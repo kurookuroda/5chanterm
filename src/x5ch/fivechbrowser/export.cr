@@ -232,15 +232,11 @@ module X5ch
     # thread_external_id は "5ch:host/path/datnum" 形式で、各投稿の external_id 組み立てに使う。
     # Ruby版には存在しない、このプロジェクト独自の機能。
     def self.parse_posts_for_export(html : String, thread_external_id : String) : Array(ExportPost)
-      chunks = html.split(POST_CHUNK_SPLIT_PATTERN)
-      chunks = chunks.size > 0 ? chunks[1..] : chunks
-
       posts = [] of ExportPost
 
-      chunks.each do |chunk|
-        id_match = POST_ID_PATTERN.match(chunk)
-        next unless id_match
-        num = id_match[1].to_i
+      post_chunks(html).each do |(open_tag, chunk)|
+        num = post_num(open_tag, chunk)
+        next if num == 0
 
         author_display = "名無し"
         mail_encoded = nil.as(String?)
@@ -257,15 +253,9 @@ module X5ch
           end
         end
 
-        posted_at_raw = ""
-        if m = POST_DATE_PATTERN.match(chunk)
-          posted_at_raw = m[1].strip
-        end
+        posted_at_raw = post_date_text(chunk)
 
-        user_id = ""
-        if m = POST_UID_PATTERN.match(chunk)
-          user_id = m[1].strip.lchop("ID:").strip
-        end
+        user_id = post_uid_text(open_tag, chunk).lchop("ID:")
 
         body_html = ""
         if m = POST_CONTENT_PATTERN.match(chunk)
