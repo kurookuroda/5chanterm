@@ -1,0 +1,1976 @@
+diff --git a/spec/search_spec.cr b/spec/search_spec.cr
+new file mode 100644
+index 0000000..2faea96
+--- /dev/null
++++ b/spec/search_spec.cr
+@@ -0,0 +1,74 @@
++require "./spec_helper"
++
++private class StubHistory
++  include X5ch::FivechBrowser::HistoryStore
++
++  def get_last_read(board_url : String, dat_file : String) : Int32
++    0
++  end
++
++  def exists?(board_url : String, dat_file : String) : Bool
++    false
++  end
++
++  def add_new_thread(title : String, board_url : String, dat_file : String) : Nil
++  end
++end
++
++FIND_FIXTURE = <<-HTML
++  <html><body>
++  <a class="list_line_link" href="//mao.5ch.io/test/read.cgi/linux/1765829109/">
++  <div class="list_line_link_title">テスト &amp; スレッド [862423712] (508)</div>
++  </a>
++  <a class="list_line_link" href="//egg.5ch.net/test/read.cgi/newsplus/1795000000/">
++  <div class="list_line_link_title">注記なしスレ</div>
++  </a>
++  </body></html>
++  HTML
++
++FF5CH_FIXTURE = <<-HTML
++  <html><body>
++  <a href="https://mao.5ch.net/test/read.cgi/linux/1765829109/">テストスレ (123)</a>
++  </body></html>
++  HTML
++
++describe X5ch::FivechBrowser do
++  it "parses find results with unescape, note-stripping and count extraction" do
++    results = X5ch::FivechBrowser.parse_search_results(FIND_FIXTURE, "find", StubHistory.new)
++    results.size.should eq(2)
++    results[0].title.should eq("テスト & スレッド")
++    results[0].count.should eq(508)
++    results[0].board_url.should eq("https://mao.5ch.io/linux/")
++    results[0].dat_file.should eq("1765829109.dat")
++    results[1].title.should eq("注記なしスレ")
++    results[1].count.should eq(0)
++  end
++
++  it "parses ff5ch results" do
++    results = X5ch::FivechBrowser.parse_search_results(FF5CH_FIXTURE, "ff5ch", StubHistory.new)
++    results.size.should eq(1)
++    results[0].title.should eq("テストスレ")
++    results[0].count.should eq(123)
++  end
++
++  it "sorts results by new and count, stably" do
++    results = [
++      X5ch::FivechBrowser::ThreadInfo.new(dat_file: "1000000000.dat", title: "old", count: 10),
++      X5ch::FivechBrowser::ThreadInfo.new(dat_file: "1795000000.dat", title: "new", count: 5),
++      X5ch::FivechBrowser::ThreadInfo.new(dat_file: "1500000000.dat", title: "mid", count: 99),
++    ]
++    X5ch::FivechBrowser.sort_results(results, "new").map(&.title).should eq(["new", "mid", "old"])
++    X5ch::FivechBrowser.sort_results(results, "count").map(&.title).should eq(["mid", "old", "new"])
++    X5ch::FivechBrowser.sort_results(results, "asis").map(&.title).should eq(["old", "new", "mid"])
++    expect_raises(X5ch::FivechBrowser::SearchError, "未知のソート方式: bogus") do
++      X5ch::FivechBrowser.sort_results(results, "bogus")
++    end
++  end
++
++  it "rejects unknown backends before fetching" do
++    fetcher = X5ch::FivechBrowser::Fetcher.new("test-agent")
++    expect_raises(X5ch::FivechBrowser::SearchError, "未知の検索バックエンド: bogus") do
++      X5ch::FivechBrowser.search_global(fetcher, StubHistory.new, "keyword", "bogus")
++    end
++  end
++end
+diff --git a/spec/spec_helper.cr b/spec/spec_helper.cr
+new file mode 100644
+index 0000000..a4831f0
+--- /dev/null
++++ b/spec/spec_helper.cr
+@@ -0,0 +1,4 @@
++require "spec"
++require "../src/x5ch/fivechbrowser/search"
++require "../src/x5ch/webhook/webhook"
++require "../src/x5ch/translate/translate"
+diff --git a/spec/translate_spec.cr b/spec/translate_spec.cr
+new file mode 100644
+index 0000000..ce16c39
+--- /dev/null
++++ b/spec/translate_spec.cr
+@@ -0,0 +1,325 @@
++require "./spec_helper"
++require "json"
++require "uri"
++require "file_utils"
++
++# 偽の gtx 応答を作る: クエリ q を取り出し、"[訳] " を付けて返す。
++# 番兵はそのまま含めて返すので、restore の確認にも使える。
++def fake_gtx_echo(url : String) : String
++  uri = URI.parse(url)
++  q = URI::Params.parse(uri.query || "")["q"]
++  JSON.build do |json|
++    json.array do
++      json.array do
++        json.array do
++          json.string "[訳] #{q}"
++          json.string q
++        end
++      end
++      json.null
++      json.string "ja"
++    end
++  end
++end
++
++def make_translator(fetcher : Proc(String, String), cache_dir : String) : X5ch::Translate::Translator
++  X5ch::Translate::Translator.new(
++    "en",
++    interval: 0.0,
++    use_cache: true,
++    cache_dir: cache_dir,
++    fetcher: fetcher,
++    retry_base: 0.0,
++  )
++end
++
++describe X5ch::Translate do
++  describe ".encoded_length" do
++    it "ASCIIは1、 日本語1文字は9 (3バイト×3) と数える" do
++      X5ch::Translate.encoded_length("abc").should eq 3
++      X5ch::Translate.encoded_length("あ").should eq 9
++      X5ch::Translate.encoded_length("a あ").should eq 11
++    end
++  end
++
++  describe ".split_chunks" do
++    it "短いテキストは1断片のまま" do
++      X5ch::Translate.split_chunks("短い文です。").should eq ["短い文です。"]
++    end
++
++    it "長い日本語テキストを上限以下に割り、連結すると原文に戻る" do
++      text = "あ" * 2000
++      chunks = X5ch::Translate.split_chunks(text)
++      chunks.size.should be > 1
++      chunks.each do |c|
++        X5ch::Translate.encoded_length(c).should be <= X5ch::Translate::ENCODED_LIMIT
++      end
++      chunks.join.should eq text
++    end
++
++    it "文の区切りを優先し、連結すると原文に戻る" do
++      text = (["これはテストの文です。"] * 100).join("\n") + "\n終わりです！"
++      chunks = X5ch::Translate.split_chunks(text)
++      chunks.join.should eq text
++      chunks.each do |c|
++        X5ch::Translate.encoded_length(c).should be <= X5ch::Translate::ENCODED_LIMIT
++      end
++    end
++  end
++
++  describe ".protect / .restore" do
++    it "URLとアンカーを番兵に置き換え、元に戻せる" do
++      text = "これ見て https://example.com/a?b=1 と >>12 を参照"
++      guarded, tokens = X5ch::Translate.protect(text)
++      tokens.should eq ["https://example.com/a?b=1", ">>12"]
++      guarded.should_not contain "https://"
++      guarded.should contain "\u{E000}0\u{E001}"
++      guarded.should contain "\u{E000}1\u{E001}"
++      X5ch::Translate.restore(guarded, tokens).should eq text
++    end
++
++    it "番兵が欠けたテキストの restore は nil" do
++      _, tokens = X5ch::Translate.protect("https://example.com を見て")
++      X5ch::Translate.restore("番兵が消えた文", tokens).should be_nil
++    end
++
++    it "閉じ側が U+E000 に化けた番兵も restore できる (中国語訳で実際に起きる)" do
++      text = "これ https://example.com/a と >>7 を見て"
++      _, tokens = X5ch::Translate.protect(text)
++      mangled = "訳文 \u{E000}0\u{E000} と \u{E000}1\u{E000} です"
++      X5ch::Translate.restore(mangled, tokens).should eq "訳文 https://example.com/a と >>7 です"
++      X5ch::Translate.sentinels_in(mangled).should eq [0, 1]
++    end
++
++    it "URLの直後の句読点は保護対象に含めない" do
++      guarded, tokens = X5ch::Translate.protect("詳細は https://example.com/x 。")
++      tokens.should eq ["https://example.com/x"]
++      guarded.should end_with "。"
++    end
++  end
++
++  describe ".aa_line?" do
++    it "罫線やブロックの多い行をAAと判定する" do
++      X5ch::Translate.aa_line?("　┌─────────┐").should be_true
++      X5ch::Translate.aa_line?("│今日はいい天気ですね│").should be_false # 日本語が多い行はAA扱いしない
++      X5ch::Translate.aa_line?("███████▓▒░").should be_true
++    end
++
++    it "普通の文はAAと判定しない" do
++      X5ch::Translate.aa_line?("今日は天気がいいですね").should be_false
++      X5ch::Translate.aa_line?("短い").should be_false
++    end
++  end
++
++  describe ".parse_gtx_response" do
++    it "区間を連結して訳文を取り出す" do
++      body = [[["Hello ", "こんにちは"], ["world", "世界"]], nil, "ja"].to_json
++      X5ch::Translate.parse_gtx_response(body).should eq "Hello world"
++    end
++
++    it "壊れたJSONでは nil" do
++      X5ch::Translate.parse_gtx_response("not json").should be_nil
++    end
++  end
++
++  describe "Translator" do
++    it "翻訳して集計し、2回目はキャッシュから返す" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      calls = 0
++      fetcher = ->(url : String) { calls += 1; fake_gtx_echo(url) }
++      begin
++        tr = make_translator(fetcher, dir)
++        tr.translate("猫が好きです").should eq "[訳] 猫が好きです"
++        tr.translated_count.should eq 1
++        tr.failed_count.should eq 0
++        calls.should eq 1
++
++        tr.translate("猫が好きです").should eq "[訳] 猫が好きです"
++        tr.cache_hits.should eq 1
++        calls.should eq 1 # キャッシュヒット時はリクエストしない
++
++        # 新しい Translator でもファイルキャッシュから読める
++        tr2 = make_translator(fetcher, dir)
++        tr2.translate("猫が好きです").should eq "[訳] 猫が好きです"
++        tr2.cache_hits.should eq 1
++        calls.should eq 1
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
++
++    it "URLとアンカーは訳文でも原文のまま残る" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      fetcher = ->(url : String) { fake_gtx_echo(url) }
++      begin
++        tr = make_translator(fetcher, dir)
++        result = tr.translate(">>3 これ https://example.com/z 見て")
++        result.should contain "https://example.com/z"
++        result.should contain ">>3"
++        result.should_not contain "\u{E000}"
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
++
++    it "番兵を落とす応答では、その断片が原文のままになる" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      # 番兵を全部消してしまう偽サーバ
++      dropper = ->(url : String) do
++        uri = URI.parse(url)
++        q = URI::Params.parse(uri.query || "")["q"]
++        cleaned = q.gsub(Regex.new("[\u{E000}\u{E001}]\\d?"), "")
++        JSON.build do |json|
++          json.array do
++            json.array do
++              json.array do
++                json.string cleaned
++                json.string q
++              end
++            end
++            json.null
++            json.string "ja"
++          end
++        end
++      end
++      begin
++        tr = make_translator(dropper, dir)
++        result = tr.translate("リンク https://example.com/z です")
++        result.should eq "リンク https://example.com/z です"
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
++
++    it "AAの行は翻訳せず、地の文だけ訳す" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      fetcher = ->(url : String) { fake_gtx_echo(url) }
++      begin
++        tr = make_translator(fetcher, dir)
++        text = "これはAAです\n███████▓▒░\n以上です"
++        result = tr.translate(text)
++        result.should contain "███████▓▒░"
++        result.should contain "[訳] これはAAです"
++        result.should contain "[訳] 以上です"
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
++
++    it "最終失敗では空文字を返し、失敗として数える" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      failing = ->(url : String) : String { raise "network down" }
++      begin
++        tr = make_translator(failing, dir)
++        tr.translate("何か").should eq ""
++        tr.failed_count.should eq 1
++        tr.translated_count.should eq 0
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
++
++    it "空白だけのテキストはそのまま返し、集計に数えない" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      fetcher = ->(url : String) { fake_gtx_echo(url) }
++      begin
++        tr = make_translator(fetcher, dir)
++        tr.translate("   ").should eq "   "
++        tr.translated_count.should eq 0
++        tr.failed_count.should eq 0
++        tr.cache_hits.should eq 0
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
++
++    it "閉じ側の番兵が U+E000 に化ける応答でも、URLとアンカーが復元される" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      # 中国語訳の gtx が実際にやる化け方を再現する偽サーバ
++      # (クエリの番兵の閉じ側 U+E001 を U+E000 に変えて返す)
++      mangler = ->(url : String) do
++        uri = URI.parse(url)
++        q = URI::Params.parse(uri.query || "")["q"]
++        mangled_q = q.gsub("\u{E001}", "\u{E000}")
++        JSON.build do |json|
++          json.array do
++            json.array do
++              json.array do
++                json.string "[訳] #{mangled_q}"
++                json.string q
++              end
++            end
++            json.null
++            json.string "ja"
++          end
++        end
++      end
++      begin
++        tr = make_translator(mangler, dir)
++        result = tr.translate(">>3 これ https://example.com/z 見て")
++        result.should contain "https://example.com/z"
++        result.should contain ">>3"
++        result.should_not contain "\u{E000}"
++        tr.failed_count.should eq 0
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
++
++    it "レート制限 (429) では例外で打ち切り、以降の呼び出しも即例外になる" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      calls = 0
++      limited = ->(url : String) : String do
++        calls += 1
++        raise X5ch::Translate::RateLimitedError.new("429")
++      end
++      begin
++        tr = make_translator(limited, dir)
++        expect_raises(X5ch::Translate::RateLimitedError) { tr.translate("何か") }
++        tr.aborted?.should be_true
++        calls.should eq 1
++        # 打ち切り後はリクエストせず即例外
++        expect_raises(X5ch::Translate::RateLimitedError) { tr.translate("別の文") }
++        calls.should eq 1
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
++
++    it "文が原因の失敗 (ContentError) は再試行せず、その件だけ即失敗になる" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      calls = 0
++      content_fail = ->(url : String) : String do
++        calls += 1
++        raise X5ch::Translate::ContentError.new("400")
++      end
++      begin
++        tr = make_translator(content_fail, dir)
++        tr.translate("訳せない文").should eq ""
++        tr.failed_count.should eq 1
++        calls.should eq 1 # 再試行しない
++        tr.aborted?.should be_false
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
++
++    it "通信の一過性の失敗は再試行し、途中で直れば成功になる" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      calls = 0
++      flaky = ->(url : String) : String do
++        calls += 1
++        raise "network down" if calls < 3
++        fake_gtx_echo(url)
++      end
++      begin
++        tr = make_translator(flaky, dir)
++        tr.translate("猫が好きです").should eq "[訳] 猫が好きです"
++        calls.should eq 3
++        tr.translated_count.should eq 1
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
++  end
++end
+diff --git a/spec/webhook_spec.cr b/spec/webhook_spec.cr
+new file mode 100644
+index 0000000..a64f84e
+--- /dev/null
++++ b/spec/webhook_spec.cr
+@@ -0,0 +1,33 @@
++require "./spec_helper"
++require "file_utils"
++
++describe X5ch::Webhook do
++  it "formats a post" do
++    post = X5ch::FivechBrowser::Post.new(num: 42, name: "名無し", date: "2026/01/01", message: "本文")
++    X5ch::Webhook.format_post(post).should eq("**42** : 名無し : 2026/01/01\n本文")
++  end
++
++  it "loads webhook urls from a JSON array file" do
++    path = File.tempname("webhooks", ".json")
++    File.write(path, %(["https://example.com/a", " https://example.com/b ", ""]))
++    begin
++      X5ch::Webhook.load_webhook_urls(path).should eq(["https://example.com/a", "https://example.com/b"])
++    ensure
++      File.delete(path)
++    end
++  end
++
++  it "loads webhook urls from a line-based file with comments" do
++    path = File.tempname("webhooks", ".txt")
++    File.write(path, "# コメント\nhttps://example.com/a\n\nhttps://example.com/b\n")
++    begin
++      X5ch::Webhook.load_webhook_urls(path).should eq(["https://example.com/a", "https://example.com/b"])
++    ensure
++      File.delete(path)
++    end
++  end
++
++  it "returns an empty list for a missing file" do
++    X5ch::Webhook.load_webhook_urls("/nonexistent/webhooks.json").should be_empty
++  end
++end
+diff --git a/src/readme.md b/src/readme.md
+index 16c1f27..c046ead 100644
+--- a/src/readme.md
++++ b/src/readme.md
+@@ -10,11 +10,33 @@ original as a cross-reference).
+ 
+ ## Status
+ 
+-All functionality from x5ch-go is ported and verified, **except
+-`export-batch`**, which is also unimplemented in the Go source. This includes
++All functionality from x5ch-go is ported and verified, including
++`export-batch`. This includes
+ the full interactive TUI (menus, boards, threads, pager, search, Discord
+ transfer queue, history management) and the non-interactive subcommands
+-(`search`, `read`, `export`).
++(`search`, `read`, `export`, `export-batch`, `webhook-send`).
++
++The `search` subcommand supports the same `--backend auto|find|ff5ch`
++(default `auto`: find.5ch.io first, falling back to ff5ch) and
++`--sort asis|new|count` options as the Go/Python versions, and
++`webhook-send` posts `export`/`export-batch` JSON to Discord webhook
++URLs (no bot token needed), configured via `--webhook-url` or
++`~/.x5ch_webhooks.json`.
++
++The `search` and `read` subcommands also accept `--translate LANG`
++(with `--interval SEC`, default 1.0, and `--no-cache`): thread titles
++and post messages are translated from Japanese into the given language
++via Google Translate's gtx endpoint, and returned in additional
++`title_translated` / `message_translated` fields plus a `translation`
++summary in the envelope. Translations are queued one at a time,
++retried up to 5 times with doubling waits, and cached in
++`~/.cache/x5ch/translate_<lang>.jsonl`; URLs, `>>N` anchors and
++ASCII-art lines are kept verbatim. Failures are handled by cause:
++an HTTP 429 aborts translation for the remaining items (completed
++ones are kept), content-caused failures skip only that item, and
++transient network errors are retried up to 5 times with doubling
++waits. Without `--translate`, output is unchanged. This mirrors the translation feature of the hn_rs/hn_py
++Hacker News readers.
+ 
+ Beyond the Go source, this port adds an **in-TUI thread export** feature (see
+ below) that writes a Markdown/JSON snapshot of a thread to disk from directly
+@@ -26,10 +48,13 @@ subcommand.
+ ```
+ src/x5ch/
+ ├── fivechbrowser/   # HTTP fetch, HTML/JSON parsing, board menu, thread list,
+-│                     # ff5ch search, next-thread detection, browser facade,
++│                     # find/ff5ch search, next-thread detection, browser facade,
+ │                     # archival export, shared interfaces
+ ├── history/         # JSON-file-backed read-history store
+ ├── discord/         # Discord bot client (thread creation, message posting)
++├── webhook/         # Discord webhook sender (webhook-send subcommand)
++├── translate/       # Japanese→LANG translation for search/read (gtx client,
++│                     # persistent cache, chunking, URL/anchor/AA protection)
+ ├── transfer/        # background queue worker that mirrors threads to Discord
+ ├── terminal/         # raw-mode toggling, terminal size, East-Asian width
+ │                     # calculation — shared by pager/ and selector/
+@@ -39,7 +64,7 @@ src/x5ch/
+                       # rendering helpers, and main.cr (entry point)
+ ```
+ 
+-10 directories, 25 files. `terminal/` has no equivalent in x5ch-go; it was
++12 directories, 30 files. `terminal/` has no equivalent in x5ch-go; it was
+ split out during the Crystal port because both `pager/` and `selector/` need
+ the same raw-mode/size/width logic.
+ 
+@@ -50,9 +75,11 @@ Requires Crystal 1.11.2+.
+ ```sh
+ crystal build src/x5ch/cmd/main.cr -o x5ch
+ ./x5ch                                    # interactive TUI
+-./x5ch search <keyword>                   # one-shot JSON search
+-./x5ch read <board_url> <dat_file>        # one-shot JSON thread read
++./x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count] [--translate LANG]  # one-shot JSON search
++./x5ch read <board_url> <dat_file> [--translate LANG] [--interval SEC] [--no-cache]  # one-shot JSON thread read
+ ./x5ch export <board_url> <dat_file> [--since-num N]   # archival JSON export
++./x5ch export-batch --source history|queue [--incremental]  # batch archival export
++./x5ch webhook-send <json_file|-> [--webhook-url URL ...]   # post export JSON to Discord webhooks
+ ```
+ 
+ Configuration is via environment variables (all optional, sensible defaults
+@@ -64,6 +91,7 @@ under `$HOME`):
+ | `X5CH_DISCORD_CHANNEL_ID` | Discord channel to create threads in |
+ | `X5CH_HISTORY_FILE` | default `~/.x5ch_history.json` |
+ | `X5CH_QUEUE_FILE` | default `~/.x5ch_queue.json` |
++| `X5CH_WEBHOOK_URLS_FILE` | default `~/.x5ch_webhooks.json` |
+ | `X5CH_LOCK_FILE` | default `~/.x5ch.lock` |
+ | `X5CH_PID_FILE` | default `~/.x5ch.pid` |
+ | `X5CH_EXPORT_DIR` | default `./x5ch_exports` (relative to the directory `x5ch` is run from — deliberately *not* `$HOME`, see below) |
+diff --git a/src/x5ch/cmd/config.cr b/src/x5ch/cmd/config.cr
+index 488961a..911ac3f 100644
+--- a/src/x5ch/cmd/config.cr
++++ b/src/x5ch/cmd/config.cr
+@@ -10,6 +10,7 @@ module X5ch
+       property discord_channel_id : String
+       property history_file : String
+       property queue_file : String
++      property webhook_urls_file : String
+       property lock_file : String
+       property pid_file : String
+       property cache_expiration : Time::Span
+@@ -20,6 +21,7 @@ module X5ch
+         @discord_channel_id : String,
+         @history_file : String,
+         @queue_file : String,
++        @webhook_urls_file : String,
+         @lock_file : String,
+         @pid_file : String,
+         @cache_expiration : Time::Span,
+@@ -41,6 +43,7 @@ module X5ch
+         discord_channel_id: ENV["X5CH_DISCORD_CHANNEL_ID"]? || "",
+         history_file: env_or("X5CH_HISTORY_FILE", File.join(home, ".x5ch_history.json")),
+         queue_file: env_or("X5CH_QUEUE_FILE", File.join(home, ".x5ch_queue.json")),
++        webhook_urls_file: env_or("X5CH_WEBHOOK_URLS_FILE", File.join(home, ".x5ch_webhooks.json")),
+         lock_file: env_or("X5CH_LOCK_FILE", File.join(home, ".x5ch.lock")),
+         pid_file: env_or("X5CH_PID_FILE", File.join(home, ".x5ch.pid")),
+         cache_expiration: 300.seconds,
+diff --git a/src/x5ch/cmd/export_batch_cmd.cr b/src/x5ch/cmd/export_batch_cmd.cr
+new file mode 100644
+index 0000000..f55485c
+--- /dev/null
++++ b/src/x5ch/cmd/export_batch_cmd.cr
+@@ -0,0 +1,172 @@
++require "json"
++require "./config"
++require "./search_read_cmd"
++require "../fivechbrowser/browser"
++require "../history/manager"
++require "../transfer/interfaces"
++
++module X5ch
++  module Cmd
++    # ExportBatchItem は export-batch の1スレ分の結果。成功/失敗を個別に持つことで、
++    # 1スレの失敗(dat落ち・通信エラー等)がバッチ全体を止めないようにする。
++    class ExportBatchItem
++      include JSON::Serializable
++
++      property ok : Bool
++      @[JSON::Field(emit_null: false)]
++      property error : String?
++      @[JSON::Field(key: "error_type", emit_null: false)]
++      property error_type : String?
++      @[JSON::Field(emit_null: false)]
++      property source : X5ch::FivechBrowser::ExportSource?
++      @[JSON::Field(emit_null: false)]
++      property thread : X5ch::FivechBrowser::ExportThread?
++      @[JSON::Field(emit_null: false)]
++      property posts : Array(X5ch::FivechBrowser::ExportPost)?
++
++      def initialize(
++        @ok : Bool,
++        @error : String? = nil,
++        @error_type : String? = nil,
++        @source : X5ch::FivechBrowser::ExportSource? = nil,
++        @thread : X5ch::FivechBrowser::ExportThread? = nil,
++        @posts : Array(X5ch::FivechBrowser::ExportPost)? = nil,
++      )
++      end
++    end
++
++    # ExportBatchResult は export-batch が出力するJSON全体の構造 (Go版 exportBatchResult に対応)。
++    class ExportBatchResult
++      include JSON::Serializable
++
++      @[JSON::Field(key: "exported_at")]
++      property exported_at : String
++      property threads : Array(ExportBatchItem)
++
++      def initialize(@exported_at : String, @threads : Array(ExportBatchItem))
++      end
++    end
++
++    struct BatchTarget
++      property board_url : String
++      property dat_file : String
++      property since_num : Int32 # --incremental時のみ非0
++
++      def initialize(@board_url : String, @dat_file : String, @since_num : Int32 = 0)
++      end
++    end
++
++    # `x5ch export-batch --source history|queue [--incremental]` を処理する。
++    def self.run_export_batch_command(args : Array(String)) : Nil
++      source = "history"
++      incremental = false
++
++      i = 0
++      while i < args.size
++        arg = args[i]
++        if arg == "--source"
++          i += 1
++          source = args[i] if i < args.size
++        elsif arg.starts_with?("--source=")
++          source = arg.split("=", 2)[1]
++        elsif arg == "--incremental"
++          incremental = true
++        end
++        i += 1
++      end
++
++      cfg = load_config
++
++      targets =
++        case source
++        when "history"
++          load_batch_targets_from_history(cfg.history_file, incremental)
++        when "queue"
++          load_batch_targets_from_queue(cfg.queue_file)
++        else
++          STDERR.puts "不明な--source: #{source} (historyまたはqueueを指定)"
++          exit(1)
++        end
++
++      if targets.empty?
++        STDERR.puts "対象のスレッドがありません"
++        exit(1)
++      end
++
++      browser = X5ch::FivechBrowser::Browser.new(cfg.user_agent, NullHistory.new, cfg.cache_expiration)
++
++      items = [] of ExportBatchItem
++      targets.each_with_index do |t, idx|
++        STDERR.puts "[#{idx + 1}/#{targets.size}] 取得中: #{t.board_url} #{t.dat_file}"
++
++        begin
++          result = browser.export_thread_data(t.board_url, t.dat_file, t.since_num)
++          items << ExportBatchItem.new(
++            ok: true,
++            source: result.source,
++            thread: result.thread,
++            posts: result.posts,
++          )
++        rescue ex
++          items << ExportBatchItem.new(
++            ok: false,
++            error: ex.message || "",
++            error_type: classify_error_type(ex),
++            source: X5ch::FivechBrowser::ExportSource.new(
++              provider: "5ch",
++              board_url: t.board_url,
++              dat_file: t.dat_file,
++              thread_url: "",
++              scraped_at: "",
++            ),
++          )
++        end
++      end
++
++      batch = ExportBatchResult.new(
++        exported_at: Time.utc.to_s("%Y-%m-%dT%H:%M:%SZ"),
++        threads: items,
++      )
++      puts batch.to_pretty_json
++    end
++
++    def self.load_batch_targets_from_history(history_file : String, incremental : Bool) : Array(BatchTarget)
++      mgr = X5ch::History::Manager.new(history_file)
++
++      mgr.get_recent_threads.map do |r|
++        BatchTarget.new(
++          board_url: r.thread_info.board_url,
++          dat_file: r.thread_info.dat_file,
++          since_num: incremental ? r.thread_info.last_read : 0,
++        )
++      end
++    end
++
++    # load_batch_targets_from_queue はキューファイル(Transfer::Workerが永続化するもの)から対象を読む。
++    # フィールド形状を独自定義せず Transfer::Task をそのまま使うことで、
++    # 将来 Task の形が変わってもここが追従し忘れて壊れることがないようにしている。
++    def self.load_batch_targets_from_queue(queue_file : String) : Array(BatchTarget)
++      return [] of BatchTarget unless File.exists?(queue_file)
++
++      body =
++        begin
++          File.read(queue_file)
++        rescue ex
++          STDERR.puts "キューファイル読み込みエラー: #{ex.message}"
++          exit(1)
++        end
++
++      tasks =
++        begin
++          Array(X5ch::Transfer::Task).from_json(body)
++        rescue ex : JSON::ParseException
++          STDERR.puts "キューファイル解析エラー: #{ex.message}"
++          exit(1)
++        end
++
++      tasks.map do |t|
++        BatchTarget.new(board_url: t.board_url, dat_file: t.dat_file)
++      end
++    end
++  end
++end
+diff --git a/src/x5ch/cmd/main.cr b/src/x5ch/cmd/main.cr
+index a4799bd..31be817 100644
+--- a/src/x5ch/cmd/main.cr
++++ b/src/x5ch/cmd/main.cr
+@@ -5,6 +5,8 @@ require "./menus"
+ require "./content"
+ require "./search_read_cmd"
+ require "./export_cmd"
++require "./export_batch_cmd"
++require "./webhook_send_cmd"
+ require "./export_file"
+ require "../history/manager"
+ require "../discord/manager"
+@@ -33,14 +35,19 @@ module X5ch
+         when "export"
+           run_export_command(args[1..])
+           return
++        when "export-batch"
++          run_export_batch_command(args[1..])
++          return
+         when "search"
+           run_search_command(args[1..])
+           return
+         when "read"
+           run_read_command(args[1..])
+           return
++        when "webhook-send"
++          run_webhook_send_command(args[1..])
++          return
+         end
+-        # export-batch はこのCrystal移植の対象範囲外(README記載の通り未実装のまま)。
+       end
+ 
+       cfg = load_config
+diff --git a/src/x5ch/cmd/search_read_cmd.cr b/src/x5ch/cmd/search_read_cmd.cr
+index 8a2aba2..e183992 100644
+--- a/src/x5ch/cmd/search_read_cmd.cr
++++ b/src/x5ch/cmd/search_read_cmd.cr
+@@ -1,6 +1,7 @@
+ require "json"
+ require "../fivechbrowser/interfaces"
+ require "../fivechbrowser/browser"
++require "../translate/translate"
+ require "./config"
+ 
+ module X5ch
+@@ -27,6 +28,8 @@ module X5ch
+     class JsonSearchResult
+       include JSON::Serializable
+       property title : String
++      @[JSON::Field(key: "title_translated", emit_null: false)]
++      property title_translated : String?
+       property count : Int32
+       @[JSON::Field(key: "board_url")]
+       property board_url : String
+@@ -34,20 +37,22 @@ module X5ch
+       property dat_file : String
+       property url : String
+ 
+-      def initialize(@title, @count, @board_url, @dat_file, @url)
++      def initialize(@title, @count, @board_url, @dat_file, @url, @title_translated : String? = nil)
+       end
+     end
+ 
+     class JsonThread
+       include JSON::Serializable
+       property title : String
++      @[JSON::Field(key: "title_translated", emit_null: false)]
++      property title_translated : String?
+       @[JSON::Field(key: "board_url")]
+       property board_url : String
+       @[JSON::Field(key: "dat_file")]
+       property dat_file : String
+       property count : Int32
+ 
+-      def initialize(@title, @board_url, @dat_file, @count)
++      def initialize(@title, @board_url, @dat_file, @count, @title_translated : String? = nil)
+       end
+     end
+ 
+@@ -57,8 +62,23 @@ module X5ch
+       property name : String
+       property date : String
+       property message : String
++      @[JSON::Field(key: "message_translated", emit_null: false)]
++      property message_translated : String?
+ 
+-      def initialize(@num, @name, @date, @message)
++      def initialize(@num, @name, @date, @message, @message_translated : String? = nil)
++      end
++    end
++
++    # TranslationSummary は --translate 指定時の集計 (封筒の "translation" キー)。
++    class TranslationSummary
++      include JSON::Serializable
++      property lang : String
++      property translated : Int32
++      property failed : Int32
++      @[JSON::Field(key: "cache_hits")]
++      property cache_hits : Int32
++
++      def initialize(@lang, @translated, @failed, @cache_hits)
+       end
+     end
+ 
+@@ -79,6 +99,8 @@ module X5ch
+       property thread : JsonThread?
+       @[JSON::Field(emit_null: false)]
+       property posts : Array(JsonPost)?
++      @[JSON::Field(emit_null: false)]
++      property translation : TranslationSummary?
+ 
+       def initialize(
+         @ok : Bool,
+@@ -88,6 +110,7 @@ module X5ch
+         @results : Array(JsonSearchResult)? = nil,
+         @thread : JsonThread? = nil,
+         @posts : Array(JsonPost)? = nil,
++        @translation : TranslationSummary? = nil,
+       )
+       end
+     end
+@@ -108,39 +131,116 @@ module X5ch
+       io.puts(env.to_pretty_json)
+     end
+ 
+-    # `x5ch search <keyword>` を処理する。
++    # `x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count]
++    #   [--translate LANG] [--interval SEC] [--no-cache]` を処理する。
+     def self.run_search_command(args : Array(String)) : Nil
+-      if args.empty?
+-        write_envelope(JsonEnvelope.new(ok: false, error: "使い方: x5ch search <keyword>", error_type: "other"), STDERR)
++      backend = "auto"
++      sort_mode = "asis"
++      translate_lang : String? = nil
++      interval = 1.0
++      use_cache = true
++      rest = [] of String
++
++      i = 0
++      while i < args.size
++        if args[i] == "--backend" && i + 1 < args.size
++          backend = args[i + 1]
++          i += 2
++        elsif args[i] == "--sort" && i + 1 < args.size
++          sort_mode = args[i + 1]
++          i += 2
++        elsif args[i] == "--translate" && i + 1 < args.size
++          translate_lang = args[i + 1]
++          i += 2
++        elsif args[i] == "--interval" && i + 1 < args.size
++          interval = args[i + 1].to_f? || 1.0
++          i += 2
++        elsif args[i] == "--no-cache"
++          use_cache = false
++          i += 1
++        else
++          rest << args[i]
++          i += 1
++        end
++      end
++
++      if rest.empty?
++        write_envelope(JsonEnvelope.new(ok: false, error: "使い方: x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count] [--translate LANG] [--interval SEC] [--no-cache]", error_type: "other"), STDERR)
+         exit(1)
+       end
+-      keyword = args[0]
++      keyword = rest[0]
+ 
+       cfg = load_config
+       browser = X5ch::FivechBrowser::Browser.new(cfg.user_agent, NullHistory.new, cfg.cache_expiration)
+ 
+       results =
+         begin
+-          browser.search_global(keyword)
++          found = browser.search_global(keyword, backend)
++          X5ch::FivechBrowser.sort_results(found, sort_mode)
+         rescue ex
+           write_envelope(JsonEnvelope.new(ok: false, error: ex.message || "", error_type: classify_error_type(ex), error_url: extract_error_url(ex)), STDERR)
+           exit(1)
+         end
+ 
+-      json_results = results.map do |r|
+-        JsonSearchResult.new(title: r.title, count: r.count, board_url: r.board_url, dat_file: r.dat_file, url: r.url)
++      translator = nil
++      translated_titles = [] of String?
++      if lang = translate_lang
++        translator = Translate::Translator.new(lang, interval, use_cache: use_cache)
++        done = 0
++        begin
++          results.each do |r|
++            translated_titles << (r.title.strip.empty? ? nil : translator.translate(r.title))
++            done += 1
++            STDERR.puts "[翻訳] #{done}/#{results.size} 件 完了 (失敗 #{translator.failed_count} 件)"
++          end
++        rescue ex : Translate::RateLimitedError
++          STDERR.puts "[翻訳] レート制限 (429) のため翻訳を打ち切りました (#{done}/#{results.size} 件まで処理、残りは未翻訳)"
++        end
++      end
++
++      json_results = results.map_with_index do |r, idx|
++        JsonSearchResult.new(title: r.title, count: r.count, board_url: r.board_url, dat_file: r.dat_file, url: r.url, title_translated: translated_titles[idx]?)
+       end
+-      write_envelope(JsonEnvelope.new(ok: true, results: json_results))
++
++      summary = nil
++      if t = translator
++        summary = TranslationSummary.new(lang: t.lang, translated: t.translated_count, failed: t.failed_count, cache_hits: t.cache_hits)
++      end
++
++      write_envelope(JsonEnvelope.new(ok: true, results: json_results, translation: summary))
+     end
+ 
+-    # `x5ch read <board_url> <dat_file>` を処理する。
++    # `x5ch read <board_url> <dat_file>
++    #   [--translate LANG] [--interval SEC] [--no-cache]` を処理する。
+     def self.run_read_command(args : Array(String)) : Nil
+-      if args.size < 2
+-        write_envelope(JsonEnvelope.new(ok: false, error: "使い方: x5ch read <board_url> <dat_file>", error_type: "other"), STDERR)
++      translate_lang : String? = nil
++      interval = 1.0
++      use_cache = true
++      rest = [] of String
++
++      i = 0
++      while i < args.size
++        if args[i] == "--translate" && i + 1 < args.size
++          translate_lang = args[i + 1]
++          i += 2
++        elsif args[i] == "--interval" && i + 1 < args.size
++          interval = args[i + 1].to_f? || 1.0
++          i += 2
++        elsif args[i] == "--no-cache"
++          use_cache = false
++          i += 1
++        else
++          rest << args[i]
++          i += 1
++        end
++      end
++
++      if rest.size < 2
++        write_envelope(JsonEnvelope.new(ok: false, error: "使い方: x5ch read <board_url> <dat_file> [--translate LANG] [--interval SEC] [--no-cache]", error_type: "other"), STDERR)
+         exit(1)
+       end
+-      board_url = args[0]
+-      dat_file = args[1]
++      board_url = rest[0]
++      dat_file = rest[1]
+ 
+       cfg = load_config
+       browser = X5ch::FivechBrowser::Browser.new(cfg.user_agent, NullHistory.new, cfg.cache_expiration)
+@@ -154,12 +254,43 @@ module X5ch
+           exit(1)
+         end
+ 
+-      json_posts = posts.map { |p| JsonPost.new(num: p.num, name: p.name, date: p.date, message: p.message) }
++      translator = nil
++      title_translated : String? = nil
++      translated_messages = [] of String?
++      if lang = translate_lang
++        translator = Translate::Translator.new(lang, interval, use_cache: use_cache)
++        total = posts.size + (t.title.strip.empty? ? 0 : 1)
++        done = 0
++        begin
++          unless t.title.strip.empty?
++            title_translated = translator.translate(t.title)
++            done += 1
++            STDERR.puts "[翻訳] #{done}/#{total} 件 完了 (失敗 #{translator.failed_count} 件)"
++          end
++          posts.each do |p|
++            translated_messages << translator.translate(p.message)
++            done += 1
++            STDERR.puts "[翻訳] #{done}/#{total} 件 完了 (失敗 #{translator.failed_count} 件)"
++          end
++        rescue ex : Translate::RateLimitedError
++          STDERR.puts "[翻訳] レート制限 (429) のため翻訳を打ち切りました (#{done}/#{total} 件まで処理、残りは未翻訳)"
++        end
++      end
++
++      json_posts = posts.map_with_index do |p, idx|
++        JsonPost.new(num: p.num, name: p.name, date: p.date, message: p.message, message_translated: translated_messages[idx]?)
++      end
++
++      summary = nil
++      if tr = translator
++        summary = TranslationSummary.new(lang: tr.lang, translated: tr.translated_count, failed: tr.failed_count, cache_hits: tr.cache_hits)
++      end
+ 
+       write_envelope(JsonEnvelope.new(
+         ok: true,
+-        thread: JsonThread.new(title: t.title, board_url: board_url, dat_file: dat_file, count: posts.size),
++        thread: JsonThread.new(title: t.title, board_url: board_url, dat_file: dat_file, count: posts.size, title_translated: title_translated),
+         posts: json_posts,
++        translation: summary,
+       ))
+     end
+   end
+diff --git a/src/x5ch/cmd/webhook_send_cmd.cr b/src/x5ch/cmd/webhook_send_cmd.cr
+new file mode 100644
+index 0000000..63edff9
+--- /dev/null
++++ b/src/x5ch/cmd/webhook_send_cmd.cr
+@@ -0,0 +1,154 @@
++require "json"
++require "./config"
++require "../fivechbrowser/types"
++require "../webhook/webhook"
++
++module X5ch
++  module Cmd
++    # WebhookEnvelope は webhook-send の出力封筒。
++    class WebhookEnvelope
++      include JSON::Serializable
++
++      property ok : Bool
++      @[JSON::Field(key: "sent_threads")]
++      property sent_threads : Int32
++      @[JSON::Field(key: "sent_posts")]
++      property sent_posts : Int32
++      property failures : Hash(String, Array(String))
++
++      def initialize(@ok : Bool, @sent_threads : Int32, @sent_posts : Int32, @failures : Hash(String, Array(String)))
++      end
++    end
++
++    private def self.webhook_json_str(m : Hash(String, JSON::Any), key : String) : String
++      m[key]?.try(&.as_s?) || ""
++    end
++
++    private def self.webhook_json_int(m : Hash(String, JSON::Any), key : String) : Int32
++      v = m[key]?
++      return 0 unless v
++      v.as_i? || v.as_f?.try(&.to_i) || 0
++    end
++
++    # `x5ch webhook-send <json_file|-> [--webhook-url URL ...]` を処理する。
++    #
++    # `export`/`export-batch`が出力したJSON(単一ExportResult、または
++    # {threads}形式のどちらも可)を読み込み、各スレッドのposts配列を
++    # 1件ずつ、指定した(または設定ファイルの)全webhook URLへブロードキャストする。
++    def self.run_webhook_send_command(args : Array(String)) : Nil
++      urls_override = [] of String
++      positional = [] of String
++
++      i = 0
++      while i < args.size
++        arg = args[i]
++        if arg == "--webhook-url"
++          i += 1
++          urls_override << args[i] if i < args.size
++        elsif arg.starts_with?("--webhook-url=")
++          urls_override << arg.split("=", 2)[1]
++        else
++          positional << arg
++        end
++        i += 1
++      end
++
++      if positional.empty?
++        STDERR.puts "使い方: x5ch webhook-send <json_file|-> [--webhook-url URL ...]"
++        STDERR.puts "例:     x5ch export ... | x5ch webhook-send -"
++        exit(1)
++      end
++      json_path = positional[0]
++
++      raw =
++        if json_path == "-"
++          STDIN.gets_to_end
++        else
++          begin
++            File.read(json_path)
++          rescue ex
++            STDERR.puts "ファイル読み込みエラー: #{ex.message}"
++            exit(1)
++          end
++        end
++
++      data =
++        begin
++          JSON.parse(raw)
++        rescue ex : JSON::ParseException
++          STDERR.puts "JSON解析エラー: #{ex.message}"
++          exit(1)
++        end
++
++      cfg = load_config
++      urls = urls_override.empty? ? X5ch::Webhook.load_webhook_urls(cfg.webhook_urls_file) : urls_override
++      if urls.empty?
++        STDERR.puts "webhook URLが指定/設定されていません"
++        STDERR.puts "--webhook-url で指定するか、#{cfg.webhook_urls_file} を用意してください"
++        exit(1)
++      end
++
++      thread_entries = nil.as(Array(JSON::Any)?)
++      if obj = data.as_h?
++        if obj.has_key?("threads")
++          thread_entries = obj["threads"].as_a? || [] of JSON::Any
++        elsif obj.has_key?("posts")
++          thread_entries = [data]
++        end
++      end
++      unless thread_entries
++        STDERR.puts "未対応のJSON形式です(export/export-batchが出力したJSONを指定してください)"
++        exit(1)
++      end
++      entries = thread_entries
++
++      total_sent = 0
++      all_failures = {} of String => Array(String)
++
++      entries.each do |entry|
++        entry_obj = entry.as_h?
++        next unless entry_obj
++
++        posts_raw = entry_obj["posts"]?.try(&.as_a?) || [] of JSON::Any
++        next if posts_raw.empty?
++
++        thread_title = ""
++        if th = entry_obj["thread"]?.try(&.as_h?)
++          thread_title = th["title"]?.try(&.as_s?) || ""
++        end
++
++        posts = posts_raw.map do |pr|
++          p = pr.as_h? || {} of String => JSON::Any
++          name = webhook_json_str(p, "author_name_display")
++          name = "名無し" if name.empty?
++          date = webhook_json_str(p, "posted_at")
++          date = webhook_json_str(p, "posted_at_raw") if date.empty?
++          message = webhook_json_str(p, "body_display")
++          message = webhook_json_str(p, "body_raw") if message.empty?
++          X5ch::FivechBrowser::Post.new(
++            num: webhook_json_int(p, "num"),
++            name: name,
++            date: date,
++            message: message,
++          )
++        end
++
++        failures = X5ch::Webhook.broadcast_posts(urls, posts)
++        total_sent += posts.size
++        failures.each do |url, nums|
++          nums.each do |n|
++            (all_failures[url] ||= [] of String) << "#{thread_title}##{n}"
++          end
++        end
++      end
++
++      puts WebhookEnvelope.new(
++        ok: all_failures.empty?,
++        sent_threads: entries.size,
++        sent_posts: total_sent,
++        failures: all_failures,
++      ).to_pretty_json
++      exit(1) unless all_failures.empty?
++    end
++  end
++end
+diff --git a/src/x5ch/fivechbrowser/browser.cr b/src/x5ch/fivechbrowser/browser.cr
+index 0b12161..073eb8e 100644
+--- a/src/x5ch/fivechbrowser/browser.cr
++++ b/src/x5ch/fivechbrowser/browser.cr
+@@ -93,6 +93,10 @@ module X5ch
+         X5ch::FivechBrowser.search_global(@fetcher, @history, keyword)
+       end
+ 
++      def search_global(keyword : String, backend : String) : Array(ThreadInfo)
++        X5ch::FivechBrowser.search_global(@fetcher, @history, keyword, backend)
++      end
++
+       # 指定スレッドをアーカイブ用の完全なJSON構造で取得する。
+       # since_num が0より大きい場合、その番号以下のレスは posts から除外する
+       # (thread.post_count は除外前の総レス数のまま)。
+diff --git a/src/x5ch/fivechbrowser/search.cr b/src/x5ch/fivechbrowser/search.cr
+index e3709a7..54ac5f8 100644
+--- a/src/x5ch/fivechbrowser/search.cr
++++ b/src/x5ch/fivechbrowser/search.cr
+@@ -1,4 +1,5 @@
+ require "uri"
++require "html"
+ require "./types"
+ require "./fetch"
+ require "./interfaces"
+@@ -9,13 +10,30 @@ module X5ch
+     class SearchError < Exception
+     end
+ 
+-    SEARCH_BASE_URL = "https://ff5ch.syoboi.jp/?q="
++    # 検索バックエンドは2つある。
++    #   - find: 公式 find.5ch.io のスレタイ検索。拾う範囲が広いが並びは勢い順で緩い。
++    #   - ff5ch: ff5ch.syoboi.jp のスレタイ検索。題名一致の精度は高いが件数は少ない。
++    #
++    # 既定の backend="auto" は find を主、ff5ch を副とし、find がエラーになるか
++    # 0件だった場合に ff5ch へ自動で切り替える。
++    # どちらも結果HTMLから read.cgi リンクを抜く方式で、得られる情報は同等。
++    # (Go版 search.go / Python版 search.py と同一仕様)
++
++    SEARCH_BASE_URL      = "https://ff5ch.syoboi.jp/?q="
++    FIND_SEARCH_BASE_URL = "https://find.5ch.io/search?q="
+ 
+     SEARCH_RESULT_PATTERN = /<a\s+[^>]*href="(https?:\/\/[^.]+\.5ch\.(?:net|io)\/test\/read\.cgi\/[^\/]+\/\d+\/?)"[^>]*>(.+?)<\/a>/i
+-    THREAD_URL_PATTERN    = /https?:\/\/([^.]+)\.5ch\.(?:net|io)\/test\/read\.cgi\/([^\/]+)\/(\d+)\/?/
+-    TITLE_COUNT_PATTERN   = /^(.*)\((\d+)\)$/
++    # find.5ch.io の結果は <a class="list_line_link" href="//host/test/read.cgi/...">
++    # の中に <div class="list_line_link_title">題名 (件数)</div> が入る形。
++    # Go版の (?is) のうち s (DOTALL) は Crystal では /m が対応する。
++    FIND_RESULT_PATTERN     = /<a\s+class="list_line_link"\s+href="(\/\/[^.]+\.5ch\.(?:net|io)\/test\/read\.cgi\/[^\/]+\/\d+\/?)"[^>]*>\s*<div class="list_line_link_title">(.*?)<\/div>/im
++    THREAD_URL_PATTERN      = /https?:\/\/([^.]+)\.5ch\.(?:net|io)\/test\/read\.cgi\/([^\/]+)\/(\d+)\/?/
++    FIND_THREAD_URL_PATTERN = /^(?:https?:)?\/\/([^.]+)\.5ch\.(?:net|io)\/test\/read\.cgi\/([^\/]+)\/(\d+)\/?/
++    TITLE_COUNT_PATTERN     = /^(.*)\((\d+)\)$/
++    # find は題名の末尾に [数字] の注記を付けることがある (例: "...購入www [862423712] (508)")。
++    FIND_TITLE_NOTE_PATTERN = /\s*\[\d+\]$/
+ 
+-    # ff5ch.syoboi.jp (5ch全板横断検索サイト) は5ch.io自体と異なりUTF-8で応答するため、
++    # ff5ch.syoboi.jp と find.5ch.io は5ch.io自体と異なりUTF-8で応答するため、
+     # CP932デコード(decode_to_utf8)ではなくUTF-8としての妥当性チェックのみ行う。
+     # 不正なバイト列が混ざっていた場合は置換文字(U+FFFD)に差し替えて処理を続行する
+     # (Go版の strings.ToValidUTF8、Ruby原典の String#scrub と同じ役割)。
+@@ -24,38 +42,35 @@ module X5ch
+       s.valid_encoding? ? s : s.scrub
+     end
+ 
+-    # キーワードでff5ch経由の全板横断検索を行う。
+-    def self.search_global(fetcher : Fetcher, history : HistoryStore, keyword : String) : Array(ThreadInfo)
+-      search_url = SEARCH_BASE_URL + URI.encode_www_form(keyword)
+-
+-      body, _ =
+-        begin
+-          fetcher.fetch(search_url)
+-        rescue ex : FetchError
+-          raise SearchError.new("検索エラー: #{ex.message}")
+-        end
+-
+-      html = to_valid_utf8(body)
++    # clean_title は結果HTMLから抜いた生の題名を整形し、{題名, レス数} を返す。
++    # unescape / strip_note は find バックエンドの結果に対してのみ有効にする。
++    def self.clean_title(raw_title : String, unescape : Bool, strip_note : Bool) : Tuple(String, Int32)
++      title = raw_title.gsub(HTML_TAG_PATTERN, "").strip
++      title = HTML.unescape(title) if unescape
++      count = 0
++      if cm = TITLE_COUNT_PATTERN.match(title)
++        title = cm[1].strip
++        count = cm[2].to_i? || 0
++      end
++      title = title.gsub(FIND_TITLE_NOTE_PATTERN, "").strip if strip_note
++      {title, count}
++    end
+ 
++    def self.collect_results(matches : Array(Regex::MatchData), thread_pattern : Regex, history : HistoryStore, unescape : Bool, strip_note : Bool) : Array(ThreadInfo)
+       results = [] of ThreadInfo
+ 
+-      html.scan(SEARCH_RESULT_PATTERN) do |m|
++      matches.each do |m|
+         full_url = m[1]
+         raw_title = m[2]
+ 
+-        url_parts = THREAD_URL_PATTERN.match(full_url)
++        url_parts = thread_pattern.match(full_url)
+         next unless url_parts
+ 
+         server = url_parts[1]
+         board_name = url_parts[2]
+         dat_num = url_parts[3]
+ 
+-        title = raw_title.gsub(HTML_TAG_PATTERN, "").strip
+-        count = 0
+-        if cm = TITLE_COUNT_PATTERN.match(title)
+-          title = cm[1].strip
+-          count = cm[2].to_i? || 0
+-        end
++        title, count = clean_title(raw_title, unescape, strip_note)
+ 
+         board_url = "https://#{server}.5ch.io/#{board_name}/"
+         dat_file = "#{dat_num}.dat"
+@@ -74,5 +89,91 @@ module X5ch
+ 
+       results
+     end
++
++    # parse_search_results は検索結果HTMLを ThreadInfo の列に変換する。
++    # backend は "find" か "ff5ch" のどちらか。
++    def self.parse_search_results(html : String, backend : String, history : HistoryStore) : Array(ThreadInfo)
++      if backend == "find"
++        collect_results(html.scan(FIND_RESULT_PATTERN), FIND_THREAD_URL_PATTERN, history, true, true)
++      else
++        collect_results(html.scan(SEARCH_RESULT_PATTERN), THREAD_URL_PATTERN, history, false, false)
++      end
++    end
++
++    def self.search_with_backend(fetcher : Fetcher, history : HistoryStore, keyword : String, backend : String) : Array(ThreadInfo)
++      search_url =
++        case backend
++        when "ff5ch"
++          SEARCH_BASE_URL + URI.encode_www_form(keyword)
++        when "find"
++          FIND_SEARCH_BASE_URL + URI.encode_www_form(keyword)
++        else
++          raise SearchError.new("未知の検索バックエンド: #{backend}")
++        end
++
++      body, _ =
++        begin
++          fetcher.fetch(search_url)
++        rescue ex : FetchError
++          raise SearchError.new("検索エラー: #{ex.message}")
++        end
++
++      parse_search_results(to_valid_utf8(body), backend, history)
++    end
++
++    # キーワードで既定バックエンド("auto")の全板横断検索を行う。
++    # 対話メニューとCLIで同じ検索経路を使う
++    # (Rust版・Python版は facade の既定が auto で、TUIからも auto で検索する)。
++    def self.search_global(fetcher : Fetcher, history : HistoryStore, keyword : String) : Array(ThreadInfo)
++      search_global(fetcher, history, keyword, "auto")
++    end
++
++    # backend ("auto" / "find" / "ff5ch") を指定して全板横断検索を行う。
++    # "auto" は find を主にし、エラーになるか0件だった場合に ff5ch へ切り替える。
++    def self.search_global(fetcher : Fetcher, history : HistoryStore, keyword : String, backend : String) : Array(ThreadInfo)
++      return search_with_backend(fetcher, history, keyword, backend) unless backend == "auto"
++
++      results =
++        begin
++          search_with_backend(fetcher, history, keyword, "find")
++        rescue SearchError
++          [] of ThreadInfo
++        end
++      return results unless results.empty?
++
++      search_with_backend(fetcher, history, keyword, "ff5ch")
++    end
++
++    # sort_results は検索結果を並べ替える。
++    #   - "asis": バックエンドが返した順のまま (find なら勢い順)。
++    #   - "new": スレ立て時刻の新しい順。dat番号 (UNIX時刻) の降順で代用する。
++    #   - "count": レス数の多い順。
++    # 同点の場合は元の順序を保つ (Python の sorted / Go の SliceStable と同じ安定ソート)。
++    def self.sort_results(results : Array(ThreadInfo), mode : String) : Array(ThreadInfo)
++      case mode
++      when "asis"
++        results
++      when "new"
++        indexed = results.each_with_index.to_a
++        indexed.sort_by! do |pair|
++          r, i = pair
++          {-dat_number(r.dat_file), i}
++        end
++        indexed.map { |pair| pair[0] }
++      when "count"
++        indexed = results.each_with_index.to_a
++        indexed.sort_by! do |pair|
++          r, i = pair
++          {-r.count, i}
++        end
++        indexed.map { |pair| pair[0] }
++      else
++        raise SearchError.new("未知のソート方式: #{mode}")
++      end
++    end
++
++    def self.dat_number(dat_file : String) : Int32
++      dat_file.sub(/\.dat$/, "").to_i? || 0
++    end
+   end
+ end
+diff --git a/src/x5ch/translate/translate.cr b/src/x5ch/translate/translate.cr
+new file mode 100644
+index 0000000..470e241
+--- /dev/null
++++ b/src/x5ch/translate/translate.cr
+@@ -0,0 +1,398 @@
++require "http/client"
++require "json"
++require "uri"
++require "file_utils"
++
++module X5ch
++  # Translate は日本語テキストを指定言語へ翻訳する (HN版 hn_rs/hn_py の翻訳機能と同一仕様)。
++  #
++  # - エンジンは Google Translate の gtx 端点 (キー不要、原文言語は ja 固定)。
++  # - 1件ずつ順に処理し、リクエスト間隔 (既定1秒) を空ける。
++  # - 失敗は原因で扱いを変える:
++  #   * レート制限 (HTTP 429): 以降は確実に失敗するので全体を打ち切る
++  #     (RateLimitedError を投げ、呼び出し側は成功分だけで結果を出す)。
++  #   * 文が原因の失敗 (400系、応答の異常・訳文が空): 同じ文では再試行しても
++  #     無駄なので、その件だけ即失敗にして次へ進む (訳文は空文字)。
++  #   * 通信の一過性の失敗 (例外、5xx): 最大5回まで待ち時間を倍々にしながら
++  #     再試行し、最終失敗でも呼び出し側は止めず、訳文は空文字を返す。
++  # - 長文は「URLエンコード後の長さ3000以下」に分割して送る。
++  # - URL と >>アンカー は番兵 (U+E000+番号+U+E001) で保護し、番兵が消えた
++  #   断片は原文のまま返す。中国語への翻訳では閉じ側の U+E001 が U+E000 に
++  #   化けて返ることがあるため、復元の判定は閉じ側がどちらの文字でもよい。
++  # - AA (アスキーアート) の行は翻訳せず原文のまま残す (5ch固有の事情)。
++  # - 翻訳結果は ~/.cache/x5ch/translate_<言語>.jsonl に永続化し、再実行時は
++  #   キャッシュから即返す。
++  module Translate
++    ENCODED_LIMIT = 3000
++    MAX_RETRIES   = 5
++
++    GTX_ENDPOINT = "https://translate.googleapis.com/translate_a/single"
++
++    URL_PATTERN    = /https?:\/\/[^\s<>"'、。！？）」』]+/
++    ANCHOR_PATTERN = />>\d+/
++
++    # RateLimitedError は gtx のレート制限 (HTTP 429)。以降のリクエストも
++    # 確実に失敗するため、翻訳全体の打ち切りを伝える。
++    class RateLimitedError < Exception
++    end
++
++    # ContentError は文が原因の失敗 (HTTP 400系)。その件だけの失敗として扱う。
++    class ContentError < Exception
++    end
++
++    # AA判定に使う文字の範囲 (罫線・ブロック・幾何学・ブラーユ・半角カナ等)。
++    private def self.aa_char?(c : Char) : Bool
++      o = c.ord
++      (0x2500 <= o <= 0x259F) || # 罫線・ブロック要素
++        (0x25A0 <= o <= 0x25FF) || # 幾何学模様
++        (0x2800 <= o <= 0x28FF) || # 点字 (AAで多用される)
++        (0xFF66 <= o <= 0xFF9D) || # 半角カナ
++        o == 0x3000 ||             # 全角スペース
++        o == 0xFF3F ||             # ＿
++        o == 0xFFE3 ||             # ￣
++        o == 0xFF0F ||             # ／
++        o == 0xFF3C ||             # ＼
++        o == 0xFF5C ||             # ｜
++        o == 0x2015                # ―
++    end
++
++    # aa_line? は行がAA (アスキーアート) らしいかを判定する。
++    # AA文字が半分以上を占める4文字以上の行をAAとみなす。
++    def self.aa_line?(line : String) : Bool
++      chars = line.strip.chars
++      return false if chars.size < 4
++      aa = chars.count { |c| aa_char?(c) }
++      aa * 2 >= chars.size
++    end
++
++    # encoded_length は www-form エンコード後のバイト数を数える
++    # (安全なASCIIは1、それ以外は1バイトあたり3 (%XX) として概算)。
++    def self.encoded_length(s : String) : Int32
++      total = 0
++      s.each_char do |c|
++        if c.ascii? && (c.alphanumeric? || c == '-' || c == '_' || c == '.' || c == '~' || c == ' ')
++          total += 1
++        else
++          total += c.bytesize * 3
++        end
++      end
++      total
++    end
++
++    # protect は URL とアンカーを番兵に置き換え、{置換後テキスト, 原文リスト} を返す。
++    def self.protect(text : String) : Tuple(String, Array(String))
++      tokens = [] of String
++      replacer = ->(matched : String) do
++        tokens << matched
++        "\u{E000}#{tokens.size - 1}\u{E001}"
++      end
++      guarded = text.gsub(URL_PATTERN) { |m| replacer.call(m) }
++      guarded = guarded.gsub(ANCHOR_PATTERN) { |m| replacer.call(m) }
++      {guarded, tokens}
++    end
++
++    SENTINEL_PATTERN = Regex.new("\u{E000}(\\d+)[\u{E000}\u{E001}]")
++
++    # restore は番兵を原文に戻す。番兵が1つでも欠けていれば nil を返す。
++    # 閉じ側の文字は U+E001 のほか、中国語訳で化けた U+E000 も受け付ける。
++    def self.restore(text : String, tokens : Array(String)) : String?
++      result = text
++      tokens.each_with_index do |tok, i|
++        pattern = Regex.new("\u{E000}#{i}[\u{E000}\u{E001}]")
++        return nil unless result.matches?(pattern)
++        result = result.gsub(pattern, tok)
++      end
++      result
++    end
++
++    # sentinels_in はテキストに含まれる番兵の番号一覧を返す (断片ごとの生存確認用)。
++    def self.sentinels_in(text : String) : Array(Int32)
++      text.scan(SENTINEL_PATTERN).map { |m| m[1].to_i }
++    end
++
++    # split_chunks はテキストを、エンコード長が limit 以下になる断片に分割する。
++    # 改行・文末 (。．！？) を優先して区切り、それでも長い断片は文字単位で割る。
++    # 断片を連結すると原文に戻る。
++    def self.split_chunks(text : String, limit : Int32 = ENCODED_LIMIT) : Array(String)
++      pieces = [] of String
++      text.split('\n').each_with_index do |line, li|
++        seg = li == 0 ? line : "\n" + line
++        # 文単位に粗く割る (区切り文字は前の文に付ける)
++        buf = ""
++        seg.each_char do |c|
++          buf += c
++          if c == '。' || c == '．' || c == '！' || c == '？'
++            pieces << buf
++            buf = ""
++          end
++        end
++        pieces << buf unless buf.empty?
++      end
++
++      chunks = [] of String
++      current = ""
++      pieces.each do |piece|
++        if encoded_length(piece) > limit
++          unless current.empty?
++            chunks << current
++            current = ""
++          end
++          chunks.concat(hard_split(piece, limit))
++        elsif encoded_length(current + piece) <= limit
++          current += piece
++        else
++          chunks << current
++          current = piece
++        end
++      end
++      chunks << current unless current.empty?
++      chunks
++    end
++
++    private def self.hard_split(text : String, limit : Int32) : Array(String)
++      chunks = [] of String
++      current = ""
++      current_len = 0
++      text.each_char do |c|
++        cl = encoded_length(c.to_s)
++        if current_len + cl > limit && !current.empty?
++          chunks << current
++          current = ""
++          current_len = 0
++        end
++        current += c
++        current_len += cl
++      end
++      chunks << current unless current.empty?
++      chunks
++    end
++
++    # parse_gtx_response は gtx の応答JSONから訳文を取り出す。失敗時は nil。
++    def self.parse_gtx_response(body : String) : String?
++      data = JSON.parse(body)
++      segments = data.as_a[0].as_a
++      String.build do |io|
++        segments.each do |seg|
++          if piece = seg.as_a[0]?.try(&.as_s?)
++            io << piece
++          end
++        end
++      end
++    rescue
++      nil
++    end
++
++    def self.default_cache_dir : String
++      xdg = ENV["XDG_CACHE_HOME"]?
++      base = (xdg && !xdg.empty?) ? xdg : File.join(Path.home.to_s, ".cache")
++      File.join(base, "x5ch")
++    end
++
++    class Translator
++      getter lang : String
++      getter translated_count : Int32 = 0
++      getter failed_count : Int32 = 0
++      getter cache_hits : Int32 = 0
++      # aborted? はレート制限で打ち切り済みかどうか。
++      getter? aborted : Bool = false
++
++      @cache : Hash(String, String)?
++      @cache_path : String
++      @last_request_at : Time? = nil
++
++      # fetcher はテスト差し替え用 (URLを受け取り応答本文を返す手続き)。
++      # retry_base は再試行の初回待ち秒数 (テストでは0にする)。
++      def initialize(
++        @lang : String,
++        @interval : Float64 = 1.0,
++        use_cache : Bool = true,
++        cache_dir : String? = nil,
++        @fetcher : Proc(String, String)? = nil,
++        @retry_base : Float64 = 1.0,
++      )
++        dir = cache_dir || Translate.default_cache_dir
++        @cache_path = File.join(dir, "translate_#{@lang}.jsonl")
++        if use_cache
++          @cache = load_cache(@cache_path)
++        end
++      end
++
++      # translate は1件のテキストを翻訳する。最終失敗時は空文字を返す。
++      # 空白だけのテキストはそのまま返し、集計にも数えない。
++      # レート制限に当たった場合は RateLimitedError を投げる (以降も投げ続ける)。
++      def translate(text : String) : String
++        raise RateLimitedError.new("gtx レート制限のため打ち切り済み") if @aborted
++        return text if text.strip.empty?
++
++        if cache = @cache
++          if hit = cache[text]?
++            @cache_hits += 1
++            return hit
++          end
++        end
++
++        result = translate_uncached(text)
++        if result.nil?
++          @failed_count += 1
++          return ""
++        end
++
++        @translated_count += 1
++        store_cache(text, result)
++        result
++      end
++
++      private def translate_uncached(text : String) : String?
++        # 行ブロックに分ける: AA行の連続はそのまま、他の行はまとめて翻訳する。
++        blocks = [] of Tuple(Bool, String) # {is_aa, text}
++        text.split('\n').each do |line|
++          is_aa = Translate.aa_line?(line)
++          if !blocks.empty? && blocks.last[0] == is_aa
++            blocks[-1] = {is_aa, blocks.last[1] + "\n" + line}
++          else
++            blocks << {is_aa, line}
++          end
++        end
++
++        out = [] of String
++        blocks.each do |(is_aa, block)|
++          if is_aa || block.strip.empty?
++            out << block
++          else
++            translated = translate_prose(block)
++            return nil if translated.nil?
++            out << translated
++          end
++        end
++        out.join("\n")
++      end
++
++      private def translate_prose(text : String) : String?
++        # gtx は前後の改行を落とすため、切り離して付け直す (HN版と同じ)。
++        leading = text[/\A\n*/].size
++        trailing = text[/\n*\z/].size
++        core = text.strip('\n')
++        return text if core.strip.empty?
++
++        guarded, tokens = Translate.protect(core)
++        chunks = Translate.split_chunks(guarded)
++
++        translated_chunks = [] of String
++        chunks.each do |chunk|
++          translated = gtx_translate(chunk)
++          return nil if translated.nil?
++          # この断片にあった番兵が訳文に残っていなければ、断片ごと原文に戻す。
++          expected = Translate.sentinels_in(chunk)
++          survived = Translate.sentinels_in(translated)
++          translated_chunks << (expected.all? { |i| survived.includes?(i) } ? translated : chunk)
++        end
++
++        restored = Translate.restore(translated_chunks.join, tokens)
++        restored = core if restored.nil?
++        "\n" * leading + restored + "\n" * trailing
++      end
++
++      private def gtx_translate(chunk : String) : String?
++        raise RateLimitedError.new("gtx レート制限のため打ち切り済み") if @aborted
++        url = "#{GTX_ENDPOINT}?client=gtx&sl=ja&tl=#{URI.encode_www_form(@lang)}&dt=t&q=#{URI.encode_www_form(chunk)}"
++
++        (MAX_RETRIES + 1).times do |attempt|
++          enforce_interval
++          body =
++            begin
++              fetch(url)
++            rescue ex : RateLimitedError
++              # レート制限: 以降は確実に失敗するので全体を打ち切る。
++              @aborted = true
++              raise ex
++            rescue ContentError
++              # 文が原因の失敗: 再試行しても同じなので即失敗。
++              return nil
++            rescue
++              # 通信の一過性の失敗: 下で倍々リトライする。
++              nil
++            end
++          if body
++            parsed = Translate.parse_gtx_response(body)
++            # 応答が壊れている・訳文が空の場合も文が原因とみなし即失敗。
++            return (parsed && !parsed.empty?) ? parsed : nil
++          end
++          sleep (@retry_base * (1 << attempt)).seconds if attempt < MAX_RETRIES
++        end
++        nil
++      end
++
++      private def enforce_interval : Nil
++        if last = @last_request_at
++          elapsed = Time.utc - last
++          wait = @interval.seconds - elapsed
++          sleep wait if wait > Time::Span.zero
++        end
++        @last_request_at = Time.utc
++      end
++
++      private def fetch(url : String) : String
++        if fetcher = @fetcher
++          return fetcher.call(url)
++        end
++
++        uri = URI.parse(url)
++        host = uri.host
++        raise "gtx URLが不正です" unless host
++
++        client = HTTP::Client.new(host, uri.port, tls: uri.scheme == "https")
++        client.connect_timeout = 30.seconds
++        client.read_timeout = 30.seconds
++        begin
++          response = client.get(uri.request_target)
++          case response.status_code
++          when 200
++            response.body
++          when 429
++            raise RateLimitedError.new("gtx レート制限 (HTTP 429)")
++          when 400..499
++            raise ContentError.new("gtx HTTP Error: #{response.status_code}")
++          else
++            # 5xx等は一過性として扱い、呼び出し側で再試行する。
++            raise "gtx HTTP Error: #{response.status_code}"
++          end
++        ensure
++          client.close
++        end
++      end
++
++      private def load_cache(path : String) : Hash(String, String)
++        cache = {} of String => String
++        return cache unless File.exists?(path)
++
++        File.each_line(path) do |line|
++          line = line.strip
++          next if line.empty?
++          begin
++            obj = JSON.parse(line)
++            src = obj["src"]?.try(&.as_s?)
++            dst = obj["dst"]?.try(&.as_s?)
++            cache[src] = dst if src && dst
++          rescue JSON::ParseException
++            # 壊れた行は読み飛ばす
++          end
++        end
++        cache
++      end
++
++      private def store_cache(src : String, dst : String) : Nil
++        if cache = @cache
++          cache[src] = dst
++          begin
++            FileUtils.mkdir_p(File.dirname(@cache_path))
++            File.open(@cache_path, "a") do |f|
++              f.puts({src: src, dst: dst}.to_json)
++            end
++          rescue
++            # キャッシュ保存の失敗は翻訳自体の失敗にしない
++          end
++        end
++      end
++    end
++  end
++end
+diff --git a/src/x5ch/webhook/webhook.cr b/src/x5ch/webhook/webhook.cr
+new file mode 100644
+index 0000000..b03b80c
+--- /dev/null
++++ b/src/x5ch/webhook/webhook.cr
+@@ -0,0 +1,147 @@
++require "http/client"
++require "json"
++require "uri"
++require "../fivechbrowser/types"
++require "../discord/manager" # split_by_runes を再利用する (Python版 webhook.py と同じ配置)
++
++module X5ch
++  # Webhook は Discord Webhook 送信を担当する。
++  # discord モジュール (Bot API方式) とは独立した、より簡易な送信経路。
++  #
++  # Botトークンもスレッド作成も不要で、指定したチャンネルのWebhook URLへ直接
++  # メッセージをPOSTするだけ。複数URLを指定した場合は全URLへ同一内容を
++  # ブロードキャストする。
++  # (Go版 webhook パッケージ / Python版 webhook.py と同一仕様)
++  module Webhook
++    class WebhookError < Exception
++    end
++
++    # 投稿と投稿の間の送信間隔。
++    MESSAGE_INTERVAL = 1.second
++
++    MAX_CONTENT_RUNES = 2000 # Discord のメッセージ上限
++    CHUNK_RUNES       = 1900 # 分割送信時の1チャンクの文字数
++    CHUNK_INTERVAL    = 0.5.seconds
++
++    # load_webhook_urls は webhook URL一覧を読み込む。JSON配列・改行区切りテキストの
++    # どちらにも対応する (`#`始まりの行はコメントとして無視)。
++    # ファイルが無ければ空リストを返す。
++    def self.load_webhook_urls(path : String) : Array(String)
++      text =
++        begin
++          File.read(path)
++        rescue
++          return [] of String
++        end
++      text = text.strip
++      return [] of String if text.empty?
++
++      parsed =
++        begin
++          JSON.parse(text)
++        rescue JSON::ParseException
++          nil
++        end
++      if arr = parsed.try(&.as_a?)
++        return arr.map { |u| (u.as_s? || u.raw.to_s).strip }.reject(&.empty?)
++      end
++
++      text.lines.map(&.strip).reject { |line| line.empty? || line.starts_with?("#") }
++    end
++
++    # format_post は1レスを送信文面に整形する (Bot API版と同じフォーマット)。
++    def self.format_post(post : X5ch::FivechBrowser::Post) : String
++      "**#{post.num}** : #{post.name} : #{post.date}\n#{post.message}"
++    end
++
++    def self.post_once(url : String, content : String) : Nil
++      body = {content: content}.to_json
++
++      loop do
++        response = post_http(url, body)
++        status = response.status_code
++
++        if status == 429
++          retry_after = 1.0
++          begin
++            v = JSON.parse(response.body)["retry_after"]?.try(&.as_f?)
++            retry_after = v if v && v > 0
++          rescue JSON::ParseException
++            # retry_after が読めなければ既定の1秒で再試行する
++          end
++          sleep retry_after.seconds
++          next
++        end
++
++        if status >= 400
++          raise WebhookError.new("Webhook送信エラー: #{status} #{response.body}")
++        end
++
++        return
++      end
++    end
++
++    private def self.post_http(url : String, body : String) : HTTP::Client::Response
++      uri = URI.parse(url)
++      host = uri.host
++      raise WebhookError.new("Webhook URLが不正です: #{url}") unless host
++
++      client = HTTP::Client.new(host, uri.port, tls: uri.scheme == "https")
++      client.connect_timeout = 30.seconds
++      client.read_timeout = 30.seconds
++      begin
++        client.post(uri.request_target, headers: HTTP::Headers{"Content-Type" => "application/json"}, body: body)
++      ensure
++        client.close
++      end
++    end
++
++    # send_to_webhook は1件のメッセージを1つのURLへ送信する (2000字超は自動分割)。
++    def self.send_to_webhook(url : String, content : String) : Nil
++      if content.size <= MAX_CONTENT_RUNES
++        post_once(url, content)
++        return
++      end
++
++      parts = X5ch::Discord.split_by_runes(content, CHUNK_RUNES)
++      parts.each_with_index do |part, i|
++        chunk = i < parts.size - 1 ? part + "\n(続く...)" : part
++        post_once(url, chunk)
++        sleep CHUNK_INTERVAL
++      end
++    end
++
++    # broadcast_post は1件の投稿を全URLへブロードキャストする。
++    # 送信に失敗したURLの一覧を返す。
++    def self.broadcast_post(urls : Array(String), post : X5ch::FivechBrowser::Post) : Array(String)
++      content = format_post(post)
++      failed = [] of String
++      urls.each do |url|
++        begin
++          send_to_webhook(url, content)
++        rescue
++          failed << url
++        end
++      end
++      failed
++    end
++
++    # broadcast_posts は複数の投稿を、1件ずつ全URLへ順にブロードキャストする。
++    # 戻り値は {webhook_url: [送信失敗したpost.numのリスト]} の形。
++    def self.broadcast_posts(urls : Array(String), posts : Array(X5ch::FivechBrowser::Post)) : Hash(String, Array(Int32))
++      broadcast_posts(urls, posts, MESSAGE_INTERVAL)
++    end
++
++    def self.broadcast_posts(urls : Array(String), posts : Array(X5ch::FivechBrowser::Post), interval : Time::Span) : Hash(String, Array(Int32))
++      failures = {} of String => Array(Int32)
++      urls.each { |u| failures[u] = [] of Int32 }
++      posts.each do |post|
++        broadcast_post(urls, post).each do |u|
++          failures[u] << post.num
++        end
++        sleep interval
++      end
++      failures
++    end
++  end
++end
