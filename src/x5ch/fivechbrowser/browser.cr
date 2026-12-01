@@ -93,6 +93,10 @@ module X5ch
         X5ch::FivechBrowser.search_global(@fetcher, @history, keyword)
       end
 
+      def search_global(keyword : String, backend : String) : Array(ThreadInfo)
+        X5ch::FivechBrowser.search_global(@fetcher, @history, keyword, backend)
+      end
+
       # 指定スレッドをアーカイブ用の完全なJSON構造で取得する。
       # since_num が0より大きい場合、その番号以下のレスは posts から除外する
       # (thread.post_count は除外前の総レス数のまま)。

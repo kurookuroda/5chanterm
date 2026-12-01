@@ -5,6 +5,8 @@ require "./menus"
 require "./content"
 require "./search_read_cmd"
 require "./export_cmd"
+require "./export_batch_cmd"
+require "./webhook_send_cmd"
 require "./export_file"
 require "../history/manager"
 require "../discord/manager"
@@ -33,14 +35,19 @@ module X5ch
         when "export"
           run_export_command(args[1..])
           return
+        when "export-batch"
+          run_export_batch_command(args[1..])
+          return
         when "search"
           run_search_command(args[1..])
           return
         when "read"
           run_read_command(args[1..])
           return
+        when "webhook-send"
+          run_webhook_send_command(args[1..])
+          return
         end
-        # export-batch はこのCrystal移植の対象範囲外(README記載の通り未実装のまま)。
       end
 
       cfg = load_config

@@ -1,0 +1,446 @@
+diff --git a/spec/translate_spec.cr b/spec/translate_spec.cr
+index ce16c39..fe23445 100644
+--- a/spec/translate_spec.cr
++++ b/spec/translate_spec.cr
+@@ -321,5 +321,78 @@ describe X5ch::Translate do
+         FileUtils.rm_rf(dir)
+       end
+     end
++
++    it "jobs は 1..2 に丸められる" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      fetcher = ->(url : String) { fake_gtx_echo(url) }
++      begin
++        X5ch::Translate::Translator.new("en", 0.0, cache_dir: dir, fetcher: fetcher, jobs: 5).jobs.should eq 2
++        X5ch::Translate::Translator.new("en", 0.0, cache_dir: dir, fetcher: fetcher, jobs: 0).jobs.should eq 1
++        X5ch::Translate::Translator.new("en", 0.0, cache_dir: dir, fetcher: fetcher).jobs.should eq 1
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
++
++    it "translate_batch (jobs=2) は結果を入力順に返し、同時に2件まで処理する" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      in_flight = 0
++      max_in_flight = 0
++      slow_echo = ->(url : String) : String do
++        in_flight += 1
++        max_in_flight = Math.max(max_in_flight, in_flight)
++        sleep 0.05.seconds
++        in_flight -= 1
++        fake_gtx_echo(url)
++      end
++      begin
++        tr = X5ch::Translate::Translator.new("en", 0.0, cache_dir: dir, fetcher: slow_echo, retry_base: 0.0, jobs: 2)
++        texts = ["文その1", "文その2", "文その3", "文その4", "文その5", "文その6"]
++        results = tr.translate_batch(texts)
++        results.should eq texts.map { |t| "[訳] #{t}" }
++        max_in_flight.should eq 2
++        tr.translated_count.should eq 6
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
++
++    it "translate_batch でレート制限に当たると、例外なく完了分だけ返る" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      calls = 0
++      limited = ->(url : String) : String do
++        calls += 1
++        raise X5ch::Translate::RateLimitedError.new("429")
++      end
++      begin
++        tr = X5ch::Translate::Translator.new("en", 0.0, cache_dir: dir, fetcher: limited, retry_base: 0.0, jobs: 2)
++        results = tr.translate_batch(["文1", "文2", "文3", "文4"])
++        results.should eq [nil, nil, nil, nil]
++        tr.aborted?.should be_true
++        calls.should be <= 2 # 同時実行中の分までで打ち止め
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
++
++    it "translate_batch で文が原因の失敗は、その件だけ \"\" になる" do
++      dir = File.join(Dir.tempdir, "x5ch_translate_spec_#{Random.rand(1_000_000)}")
++      picky = ->(url : String) : String do
++        q = URI::Params.parse(URI.parse(url).query || "")["q"]
++        raise X5ch::Translate::ContentError.new("400") if q.includes?("ダメ")
++        fake_gtx_echo(url)
++      end
++      begin
++        tr = X5ch::Translate::Translator.new("en", 0.0, cache_dir: dir, fetcher: picky, retry_base: 0.0, jobs: 2)
++        results = tr.translate_batch(["良い文", "ダメな文", "別の良い文"])
++        results[0].should eq "[訳] 良い文"
++        results[1].should eq ""
++        results[2].should eq "[訳] 別の良い文"
++        tr.failed_count.should eq 1
++        tr.aborted?.should be_false
++      ensure
++        FileUtils.rm_rf(dir)
++      end
++    end
+   end
+ end
+diff --git a/src/readme.md b/src/readme.md
+index c046ead..eb41844 100644
+--- a/src/readme.md
++++ b/src/readme.md
+@@ -35,7 +35,9 @@ ASCII-art lines are kept verbatim. Failures are handled by cause:
+ an HTTP 429 aborts translation for the remaining items (completed
+ ones are kept), content-caused failures skip only that item, and
+ transient network errors are retried up to 5 times with doubling
+-waits. Without `--translate`, output is unchanged. This mirrors the translation feature of the hn_rs/hn_py
++waits. `--jobs 2` translates two items concurrently (the default is
++serial, one at a time; values above 2 are clamped to 2). Without
++`--translate`, output is unchanged. This mirrors the translation feature of the hn_rs/hn_py
+ Hacker News readers.
+ 
+ Beyond the Go source, this port adds an **in-TUI thread export** feature (see
+@@ -75,8 +77,8 @@ Requires Crystal 1.11.2+.
+ ```sh
+ crystal build src/x5ch/cmd/main.cr -o x5ch
+ ./x5ch                                    # interactive TUI
+-./x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count] [--translate LANG]  # one-shot JSON search
+-./x5ch read <board_url> <dat_file> [--translate LANG] [--interval SEC] [--no-cache]  # one-shot JSON thread read
++./x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count] [--translate LANG] [--interval SEC] [--jobs N] [--no-cache]  # one-shot JSON search
++./x5ch read <board_url> <dat_file> [--translate LANG] [--interval SEC] [--jobs N] [--no-cache]  # one-shot JSON thread read
+ ./x5ch export <board_url> <dat_file> [--since-num N]   # archival JSON export
+ ./x5ch export-batch --source history|queue [--incremental]  # batch archival export
+ ./x5ch webhook-send <json_file|-> [--webhook-url URL ...]   # post export JSON to Discord webhooks
+diff --git a/src/x5ch/cmd/search_read_cmd.cr b/src/x5ch/cmd/search_read_cmd.cr
+index e183992..7e2bfb1 100644
+--- a/src/x5ch/cmd/search_read_cmd.cr
++++ b/src/x5ch/cmd/search_read_cmd.cr
+@@ -132,12 +132,13 @@ module X5ch
+     end
+ 
+     # `x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count]
+-    #   [--translate LANG] [--interval SEC] [--no-cache]` を処理する。
++    #   [--translate LANG] [--interval SEC] [--jobs N] [--no-cache]` を処理する。
+     def self.run_search_command(args : Array(String)) : Nil
+       backend = "auto"
+       sort_mode = "asis"
+       translate_lang : String? = nil
+       interval = 1.0
++      jobs = 1
+       use_cache = true
+       rest = [] of String
+ 
+@@ -155,6 +156,9 @@ module X5ch
+         elsif args[i] == "--interval" && i + 1 < args.size
+           interval = args[i + 1].to_f? || 1.0
+           i += 2
++        elsif args[i] == "--jobs" && i + 1 < args.size
++          jobs = args[i + 1].to_i? || 1
++          i += 2
+         elsif args[i] == "--no-cache"
+           use_cache = false
+           i += 1
+@@ -165,7 +169,7 @@ module X5ch
+       end
+ 
+       if rest.empty?
+-        write_envelope(JsonEnvelope.new(ok: false, error: "使い方: x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count] [--translate LANG] [--interval SEC] [--no-cache]", error_type: "other"), STDERR)
++        write_envelope(JsonEnvelope.new(ok: false, error: "使い方: x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count] [--translate LANG] [--interval SEC] [--jobs N] [--no-cache]", error_type: "other"), STDERR)
+         exit(1)
+       end
+       keyword = rest[0]
+@@ -185,16 +189,32 @@ module X5ch
+       translator = nil
+       translated_titles = [] of String?
+       if lang = translate_lang
+-        translator = Translate::Translator.new(lang, interval, use_cache: use_cache)
+-        done = 0
+-        begin
+-          results.each do |r|
+-            translated_titles << (r.title.strip.empty? ? nil : translator.translate(r.title))
+-            done += 1
+-            STDERR.puts "[翻訳] #{done}/#{results.size} 件 完了 (失敗 #{translator.failed_count} 件)"
++        translator = Translate::Translator.new(lang, interval, use_cache: use_cache, jobs: jobs)
++        if jobs > 1
++          done = 0
++          progress = ->(n : Int32) do
++            done = n
++            STDERR.puts "[翻訳] #{n}/#{results.size} 件 完了 (失敗 #{translator.failed_count} 件)"
++            nil
++          end
++          batch = translator.translate_batch(results.map(&.title), progress)
++          results.each_with_index do |r, idx|
++            translated_titles << (r.title.strip.empty? ? nil : batch[idx])
++          end
++          if translator.aborted?
++            STDERR.puts "[翻訳] レート制限 (429) のため翻訳を打ち切りました (#{done}/#{results.size} 件まで処理、残りは未翻訳)"
++          end
++        else
++          done = 0
++          begin
++            results.each do |r|
++              translated_titles << (r.title.strip.empty? ? nil : translator.translate(r.title))
++              done += 1
++              STDERR.puts "[翻訳] #{done}/#{results.size} 件 完了 (失敗 #{translator.failed_count} 件)"
++            end
++          rescue ex : Translate::RateLimitedError
++            STDERR.puts "[翻訳] レート制限 (429) のため翻訳を打ち切りました (#{done}/#{results.size} 件まで処理、残りは未翻訳)"
+           end
+-        rescue ex : Translate::RateLimitedError
+-          STDERR.puts "[翻訳] レート制限 (429) のため翻訳を打ち切りました (#{done}/#{results.size} 件まで処理、残りは未翻訳)"
+         end
+       end
+ 
+@@ -211,10 +231,11 @@ module X5ch
+     end
+ 
+     # `x5ch read <board_url> <dat_file>
+-    #   [--translate LANG] [--interval SEC] [--no-cache]` を処理する。
++    #   [--translate LANG] [--interval SEC] [--jobs N] [--no-cache]` を処理する。
+     def self.run_read_command(args : Array(String)) : Nil
+       translate_lang : String? = nil
+       interval = 1.0
++      jobs = 1
+       use_cache = true
+       rest = [] of String
+ 
+@@ -226,6 +247,9 @@ module X5ch
+         elsif args[i] == "--interval" && i + 1 < args.size
+           interval = args[i + 1].to_f? || 1.0
+           i += 2
++        elsif args[i] == "--jobs" && i + 1 < args.size
++          jobs = args[i + 1].to_i? || 1
++          i += 2
+         elsif args[i] == "--no-cache"
+           use_cache = false
+           i += 1
+@@ -236,7 +260,7 @@ module X5ch
+       end
+ 
+       if rest.size < 2
+-        write_envelope(JsonEnvelope.new(ok: false, error: "使い方: x5ch read <board_url> <dat_file> [--translate LANG] [--interval SEC] [--no-cache]", error_type: "other"), STDERR)
++        write_envelope(JsonEnvelope.new(ok: false, error: "使い方: x5ch read <board_url> <dat_file> [--translate LANG] [--interval SEC] [--jobs N] [--no-cache]", error_type: "other"), STDERR)
+         exit(1)
+       end
+       board_url = rest[0]
+@@ -258,22 +282,44 @@ module X5ch
+       title_translated : String? = nil
+       translated_messages = [] of String?
+       if lang = translate_lang
+-        translator = Translate::Translator.new(lang, interval, use_cache: use_cache)
++        translator = Translate::Translator.new(lang, interval, use_cache: use_cache, jobs: jobs)
+         total = posts.size + (t.title.strip.empty? ? 0 : 1)
+-        done = 0
+-        begin
+-          unless t.title.strip.empty?
+-            title_translated = translator.translate(t.title)
+-            done += 1
+-            STDERR.puts "[翻訳] #{done}/#{total} 件 完了 (失敗 #{translator.failed_count} 件)"
++        if jobs > 1
++          done = 0
++          progress = ->(n : Int32) do
++            done = n
++            STDERR.puts "[翻訳] #{n}/#{total} 件 完了 (失敗 #{translator.failed_count} 件)"
++            nil
++          end
++          texts = [] of String
++          texts << t.title unless t.title.strip.empty?
++          posts.each { |p| texts << p.message }
++          batch = translator.translate_batch(texts, progress)
++          if t.title.strip.empty?
++            translated_messages = batch
++          else
++            title_translated = batch[0]
++            translated_messages = batch[1..]
+           end
+-          posts.each do |p|
+-            translated_messages << translator.translate(p.message)
+-            done += 1
+-            STDERR.puts "[翻訳] #{done}/#{total} 件 完了 (失敗 #{translator.failed_count} 件)"
++          if translator.aborted?
++            STDERR.puts "[翻訳] レート制限 (429) のため翻訳を打ち切りました (#{done}/#{total} 件まで処理、残りは未翻訳)"
++          end
++        else
++          done = 0
++          begin
++            unless t.title.strip.empty?
++              title_translated = translator.translate(t.title)
++              done += 1
++              STDERR.puts "[翻訳] #{done}/#{total} 件 完了 (失敗 #{translator.failed_count} 件)"
++            end
++            posts.each do |p|
++              translated_messages << translator.translate(p.message)
++              done += 1
++              STDERR.puts "[翻訳] #{done}/#{total} 件 完了 (失敗 #{translator.failed_count} 件)"
++            end
++          rescue ex : Translate::RateLimitedError
++            STDERR.puts "[翻訳] レート制限 (429) のため翻訳を打ち切りました (#{done}/#{total} 件まで処理、残りは未翻訳)"
+           end
+-        rescue ex : Translate::RateLimitedError
+-          STDERR.puts "[翻訳] レート制限 (429) のため翻訳を打ち切りました (#{done}/#{total} 件まで処理、残りは未翻訳)"
+         end
+       end
+ 
+diff --git a/src/x5ch/translate/translate.cr b/src/x5ch/translate/translate.cr
+index 470e241..6c01016 100644
+--- a/src/x5ch/translate/translate.cr
++++ b/src/x5ch/translate/translate.cr
+@@ -22,9 +22,13 @@ module X5ch
+   # - AA (アスキーアート) の行は翻訳せず原文のまま残す (5ch固有の事情)。
+   # - 翻訳結果は ~/.cache/x5ch/translate_<言語>.jsonl に永続化し、再実行時は
+   #   キャッシュから即返す。
++  # - 並行処理は任意 (jobs、最大2)。既定は1件ずつの直列で、並行時も結果は
++  #   入力順に組み直す。レート制限に当たったら新規の着手は止める。
+   module Translate
+     ENCODED_LIMIT = 3000
+     MAX_RETRIES   = 5
++    # 同時に送るリクエストの上限。増やしすぎるとレート制限を招くため2に固定。
++    MAX_JOBS = 2
+ 
+     GTX_ENDPOINT = "https://translate.googleapis.com/translate_a/single"
+ 
+@@ -195,13 +199,18 @@ module X5ch
+       getter cache_hits : Int32 = 0
+       # aborted? はレート制限で打ち切り済みかどうか。
+       getter? aborted : Bool = false
++      # jobs は同時に処理する件数 (1 = 直列、最大 MAX_JOBS)。
++      getter jobs : Int32
+ 
+       @cache : Hash(String, String)?
+       @cache_path : String
+       @last_request_at : Time? = nil
++      @state_mutex = Mutex.new
++      @rate_mutex = Mutex.new
+ 
+       # fetcher はテスト差し替え用 (URLを受け取り応答本文を返す手続き)。
+       # retry_base は再試行の初回待ち秒数 (テストでは0にする)。
++      # jobs は 1..MAX_JOBS に丸める。
+       def initialize(
+         @lang : String,
+         @interval : Float64 = 1.0,
+@@ -209,7 +218,9 @@ module X5ch
+         cache_dir : String? = nil,
+         @fetcher : Proc(String, String)? = nil,
+         @retry_base : Float64 = 1.0,
++        jobs : Int32 = 1,
+       )
++        @jobs = jobs.clamp(1, MAX_JOBS)
+         dir = cache_dir || Translate.default_cache_dir
+         @cache_path = File.join(dir, "translate_#{@lang}.jsonl")
+         if use_cache
+@@ -220,28 +231,91 @@ module X5ch
+       # translate は1件のテキストを翻訳する。最終失敗時は空文字を返す。
+       # 空白だけのテキストはそのまま返し、集計にも数えない。
+       # レート制限に当たった場合は RateLimitedError を投げる (以降も投げ続ける)。
++      # 並行 (translate_batch) から呼ばれてもよいよう、共有状態は mutex で守る。
+       def translate(text : String) : String
+         raise RateLimitedError.new("gtx レート制限のため打ち切り済み") if @aborted
+         return text if text.strip.empty?
+ 
+         if cache = @cache
+-          if hit = cache[text]?
+-            @cache_hits += 1
++          hit = @state_mutex.synchronize { cache[text]? }
++          if hit
++            @state_mutex.synchronize { @cache_hits += 1 }
+             return hit
+           end
+         end
+ 
+         result = translate_uncached(text)
+         if result.nil?
+-          @failed_count += 1
++          @state_mutex.synchronize { @failed_count += 1 }
+           return ""
+         end
+ 
+-        @translated_count += 1
+-        store_cache(text, result)
++        @state_mutex.synchronize do
++          @translated_count += 1
++          store_cache(text, result)
++        end
+         result
+       end
+ 
++      # translate_batch は複数件をまとめて翻訳し、入力順の結果を返す。
++      # 戻り値の nil は「レート制限で打ち切られ、着手されなかった」件。
++      # 失敗した件は "" (translate と同じ)。レート制限でも例外は投げず、
++      # 完了分を返して aborted? が真になる (呼び出し側はそれを見て知らせる)。
++      # on_progress には完了件数がその都度渡る。
++      def translate_batch(texts : Array(String), on_progress : Proc(Int32, Nil)? = nil) : Array(String?)
++        results = Array(String?).new(texts.size) { nil }
++        return results if texts.empty?
++
++        if @jobs <= 1 || texts.size == 1
++          done = 0
++          texts.each_with_index do |t, i|
++            break if @aborted
++            begin
++              results[i] = translate(t)
++            rescue RateLimitedError
++              break
++            end
++            done += 1
++            on_progress.try &.call(done)
++          end
++          return results
++        end
++
++        cursor = 0
++        completed = 0
++        finish = Channel(Nil).new
++        @jobs.times do
++          spawn do
++            loop do
++              idx = @state_mutex.synchronize do
++                if @aborted || cursor >= texts.size
++                  nil
++                else
++                  i = cursor
++                  cursor += 1
++                  i
++                end
++              end
++              break if idx.nil?
++              begin
++                results[idx] = translate(texts[idx])
++              rescue RateLimitedError
++                # この件は未翻訳 (nil) のまま。以降の割り当ても止まる。
++              end
++              unless @aborted
++                @state_mutex.synchronize do
++                  completed += 1
++                  on_progress.try &.call(completed)
++                end
++              end
++            end
++            finish.send(nil)
++          end
++        end
++        @jobs.times { finish.receive }
++        results
++      end
++
+       private def translate_uncached(text : String) : String?
+         # 行ブロックに分ける: AA行の連続はそのまま、他の行はまとめて翻訳する。
+         blocks = [] of Tuple(Bool, String) # {is_aa, text}
+@@ -322,13 +396,17 @@ module X5ch
+         nil
+       end
+ 
++      # enforce_interval はリクエスト開始の間隔を全体で空ける。
++      # 並行時も送信開始が詰まらないよう、判定と待ちは mutex の中で行う。
+       private def enforce_interval : Nil
+-        if last = @last_request_at
+-          elapsed = Time.utc - last
+-          wait = @interval.seconds - elapsed
+-          sleep wait if wait > Time::Span.zero
++        @rate_mutex.synchronize do
++          if last = @last_request_at
++            elapsed = Time.utc - last
++            wait = @interval.seconds - elapsed
++            sleep wait if wait > Time::Span.zero
++          end
++          @last_request_at = Time.utc
+         end
+-        @last_request_at = Time.utc
+       end
+ 
+       private def fetch(url : String) : String

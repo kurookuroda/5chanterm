@@ -10,11 +10,35 @@ original as a cross-reference).
 
 ## Status
 
-All functionality from x5ch-go is ported and verified, **except
-`export-batch`**, which is also unimplemented in the Go source. This includes
+All functionality from x5ch-go is ported and verified, including
+`export-batch`. This includes
 the full interactive TUI (menus, boards, threads, pager, search, Discord
 transfer queue, history management) and the non-interactive subcommands
-(`search`, `read`, `export`).
+(`search`, `read`, `export`, `export-batch`, `webhook-send`).
+
+The `search` subcommand supports the same `--backend auto|find|ff5ch`
+(default `auto`: find.5ch.io first, falling back to ff5ch) and
+`--sort asis|new|count` options as the Go/Python versions, and
+`webhook-send` posts `export`/`export-batch` JSON to Discord webhook
+URLs (no bot token needed), configured via `--webhook-url` or
+`~/.x5ch_webhooks.json`.
+
+The `search` and `read` subcommands also accept `--translate LANG`
+(with `--interval SEC`, default 1.0, and `--no-cache`): thread titles
+and post messages are translated from Japanese into the given language
+via Google Translate's gtx endpoint, and returned in additional
+`title_translated` / `message_translated` fields plus a `translation`
+summary in the envelope. Translations are queued one at a time,
+retried up to 5 times with doubling waits, and cached in
+`~/.cache/x5ch/translate_<lang>.jsonl`; URLs, `>>N` anchors and
+ASCII-art lines are kept verbatim. Failures are handled by cause:
+an HTTP 429 aborts translation for the remaining items (completed
+ones are kept), content-caused failures skip only that item, and
+transient network errors are retried up to 5 times with doubling
+waits. `--jobs 2` translates two items concurrently (the default is
+serial, one at a time; values above 2 are clamped to 2). Without
+`--translate`, output is unchanged. This mirrors the translation feature of the hn_rs/hn_py
+Hacker News readers.
 
 Beyond the Go source, this port adds an **in-TUI thread export** feature (see
 below) that writes a Markdown/JSON snapshot of a thread to disk from directly
@@ -26,10 +50,13 @@ subcommand.
 ```
 src/x5ch/
 ├── fivechbrowser/   # HTTP fetch, HTML/JSON parsing, board menu, thread list,
-│                     # ff5ch search, next-thread detection, browser facade,
+│                     # find/ff5ch search, next-thread detection, browser facade,
 │                     # archival export, shared interfaces
 ├── history/         # JSON-file-backed read-history store
 ├── discord/         # Discord bot client (thread creation, message posting)
+├── webhook/         # Discord webhook sender (webhook-send subcommand)
+├── translate/       # Japanese→LANG translation for search/read (gtx client,
+│                     # persistent cache, chunking, URL/anchor/AA protection)
 ├── transfer/        # background queue worker that mirrors threads to Discord
 ├── terminal/         # raw-mode toggling, terminal size, East-Asian width
 │                     # calculation — shared by pager/ and selector/
@@ -39,7 +66,7 @@ src/x5ch/
                       # rendering helpers, and main.cr (entry point)
 ```
 
-10 directories, 25 files. `terminal/` has no equivalent in x5ch-go; it was
+12 directories, 30 files. `terminal/` has no equivalent in x5ch-go; it was
 split out during the Crystal port because both `pager/` and `selector/` need
 the same raw-mode/size/width logic.
 
@@ -50,9 +77,11 @@ Requires Crystal 1.11.2+.
 ```sh
 crystal build src/x5ch/cmd/main.cr -o x5ch
 ./x5ch                                    # interactive TUI
-./x5ch search <keyword>                   # one-shot JSON search
-./x5ch read <board_url> <dat_file>        # one-shot JSON thread read
+./x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count] [--translate LANG] [--interval SEC] [--jobs N] [--no-cache]  # one-shot JSON search
+./x5ch read <board_url> <dat_file> [--translate LANG] [--interval SEC] [--jobs N] [--no-cache]  # one-shot JSON thread read
 ./x5ch export <board_url> <dat_file> [--since-num N]   # archival JSON export
+./x5ch export-batch --source history|queue [--incremental]  # batch archival export
+./x5ch webhook-send <json_file|-> [--webhook-url URL ...]   # post export JSON to Discord webhooks
 ```
 
 Configuration is via environment variables (all optional, sensible defaults
@@ -64,6 +93,7 @@ under `$HOME`):
 | `X5CH_DISCORD_CHANNEL_ID` | Discord channel to create threads in |
 | `X5CH_HISTORY_FILE` | default `~/.x5ch_history.json` |
 | `X5CH_QUEUE_FILE` | default `~/.x5ch_queue.json` |
+| `X5CH_WEBHOOK_URLS_FILE` | default `~/.x5ch_webhooks.json` |
 | `X5CH_LOCK_FILE` | default `~/.x5ch.lock` |
 | `X5CH_PID_FILE` | default `~/.x5ch.pid` |
 | `X5CH_EXPORT_DIR` | default `./x5ch_exports` (relative to the directory `x5ch` is run from — deliberately *not* `$HOME`, see below) |

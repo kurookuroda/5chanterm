@@ -10,6 +10,7 @@ module X5ch
       property discord_channel_id : String
       property history_file : String
       property queue_file : String
+      property webhook_urls_file : String
       property lock_file : String
       property pid_file : String
       property cache_expiration : Time::Span
@@ -20,6 +21,7 @@ module X5ch
         @discord_channel_id : String,
         @history_file : String,
         @queue_file : String,
+        @webhook_urls_file : String,
         @lock_file : String,
         @pid_file : String,
         @cache_expiration : Time::Span,
@@ -41,6 +43,7 @@ module X5ch
         discord_channel_id: ENV["X5CH_DISCORD_CHANNEL_ID"]? || "",
         history_file: env_or("X5CH_HISTORY_FILE", File.join(home, ".x5ch_history.json")),
         queue_file: env_or("X5CH_QUEUE_FILE", File.join(home, ".x5ch_queue.json")),
+        webhook_urls_file: env_or("X5CH_WEBHOOK_URLS_FILE", File.join(home, ".x5ch_webhooks.json")),
         lock_file: env_or("X5CH_LOCK_FILE", File.join(home, ".x5ch.lock")),
         pid_file: env_or("X5CH_PID_FILE", File.join(home, ".x5ch.pid")),
         cache_expiration: 300.seconds,
